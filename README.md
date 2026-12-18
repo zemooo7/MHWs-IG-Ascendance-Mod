@@ -4,7 +4,7 @@
 
 This mod brings the reworked Insect Glaive from *Ascendance* to *Monster Hunter Wilds* on PC.
 
-**[Download v0.5.0 pre-release (ZIP)](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/archive/refs/tags/v0.5.0.zip)** · [REFramework](https://github.com/praydog/REFramework-nightly/releases) · [Controls](#controls) · [Troubleshooting](#troubleshooting)
+**[Download v0.5.1 pre-release (ZIP)](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/archive/refs/tags/v0.5.1.zip)** · [REFramework](https://github.com/praydog/REFramework-nightly/releases) · [Controls](#controls) · [Troubleshooting](#troubleshooting)
 
 Steam build `26623353` · Other builds and multiplayer are untested.
 
@@ -13,7 +13,7 @@ Steam build `26623353` · Other builds and multiplayer are untested.
 1. Close the game. In Steam, right-click **Monster Hunter Wilds** and choose **Manage → Browse local files**.
 2. Install [REFramework](https://github.com/praydog/REFramework-nightly/releases) if needed. For non-VR play, put just `dinput8.dll` next to `MonsterHunterWilds.exe`.
 3. **Upgrading from 0.4.12?** Move `reframework/autorun/IGGround.lua` outside the game folder first. Leaving both scripts in `autorun` loads the mod twice. [Back up your files](#updates-and-removal) before upgrading.
-4. Unzip the mod and copy **`pak_mods`** and **`reframework`** into the game folder. Merge existing folders.
+4. Unzip the mod and copy **`pak_mods`** and **`reframework`** into the game folder. Merge existing folders and replace the mod files. **Upgrading from 0.5.0?** Make sure to replace `pak_mods/IGBoostHUD.pak` along with the Lua files.
 5. Start the game, press **Insert** and check **PAK Directory Loading** in REFramework. If you just enabled it, restart the game.
 
 Keep `IGAscendance.lua` next to the `IGAscendance` folder. It loads all three modules automatically.
@@ -60,18 +60,20 @@ The mod uses the default keys even if you remap them in-game. Controller inputs 
 
 ## Updates and removal
 
-Close the game. Back up the two PAK files and the installed Lua files outside the game folder before replacing them. The PAK files are unchanged from 0.4.12.
+Close the game. Back up the two PAK files and the installed Lua files outside the game folder before replacing them. To [roll back to 0.5.0](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/archive/refs/tags/v0.5.0.zip), restore that version’s `IGBoostHUD.pak` and all four Lua files.
 
-To uninstall, remove only the six files shown above. To [roll back to 0.4.12](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/archive/refs/tags/v0.4.12.zip), remove all four new Lua files, keep the PAK files and restore `IGGround.lua`. Leave shared folders and `dinput8.dll` in place.
+To uninstall, remove only the six files shown above. To [roll back to 0.4.12](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/archive/refs/tags/v0.4.12.zip), remove all four new Lua files and restore that version’s `IGGround.lua` and both PAK files. Leave shared folders and `dinput8.dll` in place.
 
 ## Troubleshooting
 
 - **No menu?** Check the location of `dinput8.dll` and your REFramework menu key.
 - **Module not found?** Check the folder layout above. All three modules belong in `reframework/autorun/IGAscendance/`.
-- **No new moves?** Look for `IG Ascendance 0.5.0` in REFramework. Check that both PAK files are listed and `Enable controller and keyboard/mouse routes` is on.
+- **No new moves?** Look for `IG Ascendance 0.5.1` in REFramework. Check that both PAK files are listed and `Enable controller and keyboard/mouse routes` is on.
 - **Missing Boost Gauge?** Check `IGBoostHUD.pak` and the `Native boost gauge` option.
 - **Mouse 5 not working?** Release any controller buttons, close the menu and click the left and right buttons together.
 
 [Report an issue](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/issues) with your game build, input device, extracts and button sequence. If you include lines from `re2_framework_log.txt`, look for `[IG25]` and remove personal paths before posting.
+
+Thanks to [LumineBot/Ascendance](https://github.com/LumineBot/Ascendance) for the converted HUD panels and the reference implementation for the Boost Gauge and red extract timer.
 
 Unofficial fan mod. Motion and UI assets come from *Monster Hunter Wilds* and the *Ascendance* beta. All rights belong to their respective owners.

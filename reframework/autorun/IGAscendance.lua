@@ -4,7 +4,7 @@
 -- mode is the active custom move. expect tracks a requested action until the controller confirms it.
 -- pressed is the latest input. queued retains an accepted input until its window opens.
 local ig = {
-    version = "0.5.0-dev",
+    version = "0.5.0",
     actions = {},
     combat = {},
     ui = {},

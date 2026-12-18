@@ -4,7 +4,7 @@
 
 This mod brings the reworked Insect Glaive from *Ascendance* to *Monster Hunter Wilds* on PC.
 
-**0.5.0-dev** · [REFramework](https://github.com/praydog/REFramework-nightly/releases) · [Controls](#controls) · [Troubleshooting](#troubleshooting)
+**[Download v0.5.0 pre-release (ZIP)](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/archive/refs/tags/v0.5.0.zip)** · [REFramework](https://github.com/praydog/REFramework-nightly/releases) · [Controls](#controls) · [Troubleshooting](#troubleshooting)
 
 Steam build `26623353` · Other builds and multiplayer are untested.
 
@@ -68,7 +68,7 @@ To uninstall, remove only the six files shown above. To [roll back to 0.4.12](ht
 
 - **No menu?** Check the location of `dinput8.dll` and your REFramework menu key.
 - **Module not found?** Check the folder layout above. All three modules belong in `reframework/autorun/IGAscendance/`.
-- **No new moves?** Look for `IG Ascendance 0.5.0-dev` in REFramework. Check that both PAK files are listed and `Enable controller and keyboard/mouse routes` is on.
+- **No new moves?** Look for `IG Ascendance 0.5.0` in REFramework. Check that both PAK files are listed and `Enable controller and keyboard/mouse routes` is on.
 - **Missing Boost Gauge?** Check `IGBoostHUD.pak` and the `Native boost gauge` option.
 - **Mouse 5 not working?** Release any controller buttons, close the menu and click the left and right buttons together.
 

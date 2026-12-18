@@ -4,7 +4,7 @@
 
 将《凌越》中改进后的操虫棍移植到 PC 版《怪物猎人：荒野》。
 
-**0.5.0-dev** · [REFramework](https://github.com/praydog/REFramework-nightly/releases) · [操作速查](#操作速查) · [常见问题](#常见问题)
+**[下载 v0.5.0 测试版 ZIP](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/archive/refs/tags/v0.5.0.zip)** · [REFramework](https://github.com/praydog/REFramework-nightly/releases) · [操作速查](#操作速查) · [常见问题](#常见问题)
 
 适配 Steam 构建号 `26623353`，其他版本和多人联机暂未测试。
 
@@ -68,7 +68,7 @@ MonsterHunterWilds/
 
 - **打不开菜单？** 检查 `dinput8.dll` 的位置和 REFramework 菜单快捷键。
 - **提示找不到模块？** 对照上面的目录，确认三个模块都在 `reframework/autorun/IGAscendance/` 里。
-- **新动作没生效？** 在 REFramework 中找到 `IG Ascendance 0.5.0-dev`，确认两个 PAK 都已加载，并勾选 `Enable controller and keyboard/mouse routes`。
+- **新动作没生效？** 在 REFramework 中找到 `IG Ascendance 0.5.0`，确认两个 PAK 都已加载，并勾选 `Enable controller and keyboard/mouse routes`。
 - **看不到增幅槽？** 检查 `IGBoostHUD.pak` 和 `Native boost gauge` 选项。
 - **鼠标侧键 2 没反应？** 松开手柄按键，关闭菜单，试试同时按鼠标左右键。
 

@@ -722,13 +722,20 @@ return function(ig)
 
     local function bindBoostPanel()
         local object, gui, params, phase, prior, extensions, hit, scar, drawValues
-        local holder, elapsed, retry
+        local elapsed, retry
         local go = assert(sdk.find_type_definition("via.GameObject"))
         local create = assert(go:get_method("create(System.String)"))
         local destroy = assert(go:get_method("destroy(via.GameObject)"))
+        -- Preload once. A local holder can expire between set_Asset calls
+        -- when the weapon HUD closes before the first view is ready.
+        local resource = assert(
+            sdk.create_resource("via.gui.GUIResource", "GUI/ui020000/ui025000/ui025000.gui"),
+            "IGBoostHUD.pak missing GUI025000"
+        )
+        local holder = assert(resource:create_holder_global("via.gui.GUIResourceHolder"))
         local function clear()
             if object and object:get_Valid() then destroy:call(nil, object) end
-            object, gui, holder, params, phase, drawValues = nil, nil, nil, nil, nil, nil
+            object, gui, params, phase, drawValues = nil, nil, nil, nil, nil
         end
         -- GUI025000's delayed values and controller guides belong to this panel.
         -- Combat always consumes the underlying gauge and remaining time.
@@ -816,12 +823,12 @@ return function(ig)
         local function bindValues()
             local delay = assert(params.Time_Gauge:get_ValueFloat())
             local function slider(value)
-                local native = assert(sdk.create_instance("app.WeaponGUIHudBase.cGaugeValue"))
+                local native = assert(sdk.create_instance_global("app.WeaponGUIHudBase.cGaugeValue"))
                 native:call(".ctor")
                 native:init(delay, value)
                 return native
             end
-            local energy = slider(0)
+            local energy = slider(0.0)
             local function percent() return 100 * math.max(0, ig.boost) / gain.limit end
             local time = slider(percent())
             local view = assert(gui:get_View())
@@ -833,9 +840,10 @@ return function(ig)
             local frame = child(view, main .. "PNL_Eframe")
             local fill = child(view, main .. "PNL_GaugeParts00")
             local full = child(view, main .. "PNL_GaugeParts01")
-            local capacity = 600
+            -- REFramework passes Lua integers as integer bits even to System.Single.
+            local capacity = 600.0
             params.Gauge_Max:set_ValueFloat(capacity)
-            params.Gauge_Threshold:set_ValueFloat(cost)
+            params.Gauge_Threshold:set_ValueFloat(cost + 0.0)
             base:set_PlayFrame(capacity)
             frame:set_PlayFrame(capacity)
             local stock
@@ -854,7 +862,7 @@ return function(ig)
             end
             return function()
                 local dt = ig.actor:get_Transform():get_DeltaTime() / 60
-                energy:setTargetValue(ig.gauge)
+                energy:setTargetValue(ig.gauge + 0.0)
                 time:setTargetValue(percent())
                 energy:update(dt)
                 time:update(dt)
@@ -908,12 +916,7 @@ return function(ig)
                 return
             end
             if not object then
-                local resource = assert(
-                    sdk.create_resource("via.gui.GUIResource", "GUI/ui020000/ui025000/ui025000.gui"),
-                    "IGBoostHUD.pak missing GUI025000"
-                )
-                holder = assert(resource:create_holder("via.gui.GUIResourceHolder"))
-                object = assert(create:call(nil, "IGAscendance_BoostHUD"))
+                object = assert(create:call(nil, "IGAscendance_BoostHUD")):add_ref()
                 object:set_UpdateSelf(true)
                 gui = assert(object:call("createComponent(System.Type)", sdk.typeof("via.gui.GUI")))
                 gui:set_Enabled(true)
@@ -959,7 +962,7 @@ return function(ig)
                 }) do
                     params[name] = assert(gui:call("findParameterVariable(System.String)", name), name)
                 end
-                params.Gauge_Current:set_ValueFloat(0)
+                params.Gauge_Current:set_ValueFloat(0.0)
                 -- IG has one main timer. Do not show the authoring preview's two
                 -- secondary timers or its unbound action-guide button placeholders.
                 params.Num_AddTimer:set_ValueUnsignedInt(0)

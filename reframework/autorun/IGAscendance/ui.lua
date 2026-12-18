@@ -1,0 +1,1119 @@
+-- Native gauges and guides, feedback, and REFramework controls.
+return function(ig)
+    local actions, combat, ui = ig.actions, ig.combat, ig.ui
+    local AT, mask, meter, gain = ig.actionType, ig.mask, ig.meter, ig.gain
+    local feedback, mark, pierce, cost = ig.feedback, ig.mark, ig.pierce, ig.cost
+    local note = ig.note
+
+    -- Hit stop, sound and vibration
+    function ui.feedbackLog(label, at)
+        log.info(
+            string.format(
+                "[IG25] Feedback %s run=%d ex=%d seq=%d f=%.2f",
+                label,
+                meter.id,
+                ig.mode and ig.mode - 900 or 0,
+                meter.seq,
+                at or ig.frame
+            )
+        )
+    end
+
+    function ui.feedbackWarn(tag)
+        if feedback[tag] then return end
+        feedback[tag] = true
+        ui.feedbackLog(tag .. " unavailable")
+    end
+
+    function ui.stopSpan(how)
+        local first = feedback.firstSlow
+        feedback.firstSlow = nil
+        if not first then return end
+        note(
+            string.format(
+                "Stop span run=%d ex=%d first=%d last=%d mode=%s min=%.4f dF=%.2f sampledMs=%.2f",
+                first.run,
+                first.ex,
+                first.seq,
+                first.last,
+                how,
+                first.minSpeed,
+                first.lastFrame - first.frame,
+                (os.clock() - first.clock) * 1000
+            )
+        )
+    end
+    -- mcHitStop is a hunter mini-component. The game object does not own
+    -- it as a via.Component. Sample speed independently of request logging.
+    local function readStop()
+        if not feedback.observe or ig.run.noRate then return end
+        local ctrl = ig.run.stopControl
+        if not ctrl then
+            ctrl = ig.hunter:get_field("_MiniComponents"):get_field("_HitStop")
+            assert(ctrl and ctrl:get_Owner() == ig.actor, "missing local hit stop")
+            ig.run.stopControl = ctrl
+        end
+        local speed = ctrl:get_MotionSpeed()
+        if type(speed) ~= "number" or not (speed >= 0 and speed < 20) then return end
+        if speed < 0.999 and ctrl:get_HitStopParam() then
+            if not feedback.firstSlow then
+                feedback.firstSlow = {
+                    seq = meter.seq,
+                    frame = ig.frame,
+                    run = meter.id,
+                    ex = ig.mode - 900,
+                    minSpeed = speed,
+                    clock = os.clock(),
+                }
+            end
+            feedback.firstSlow.minSpeed = math.min(feedback.firstSlow.minSpeed, speed)
+            feedback.firstSlow.last = meter.seq
+            feedback.firstSlow.lastFrame = ig.frame
+            if not feedback.slow or speed < feedback.low - 0.02 then
+                ui.feedbackLog(string.format("slow %.4f", speed))
+                feedback.low = speed
+            end
+            feedback.slow = true
+        elseif feedback.slow then
+            ui.stopSpan("resumed")
+            ui.feedbackLog("resume")
+            feedback.slow = false
+            feedback.low = nil
+        end
+    end
+    -- The native layer owns playback. Only observe WpMain availability during
+    -- each swing window, without replaying missed cues or using contact counts.
+    feedback.soundCues = {
+        [920] = { { 23, 32 }, { 51, 63 }, { 74, 81 } },
+        [940] = { { 14, 25 } },
+        [943] = { { 14, 25 } },
+        [946] = { { 14, 22 } },
+        [949] = { { 14, 22 } },
+        [952] = { { 14, 22 } },
+        [941] = { { 1, 15 } },
+        [944] = { { 1, 12 } },
+        [947] = { { 1, 15 } },
+        [953] = { { 1, 15 } },
+    }
+
+    local function soundTick()
+        local cues = feedback.soundCues[ig.mode]
+        local run = ig.run
+        for _, cue in ipairs(cues) do
+            local at = cue[1]
+            if ig.frame >= at and ig.frame < cue[2] + 1 and (not run.soundAt or run.soundAt < at) then
+                run.soundAt = at
+                local seq = ig.actor:getComponent(sdk.typeof("app.SoundHunterMotionSequence"))
+                local root = seq and seq._Hunter == ig.hunter and seq._Container
+                local main = root and root:getRegisteredContainerById(3080540548) -- SoundContainerId.WpMain
+                local reason = "container"
+                if main then
+                    reason = "unregistered"
+                    local list = main._TriggerInfoList
+                    for i = 0, list:get_Count() - 1 do
+                        local info = list:get_Item(i)
+                        if (info:get_TriggerId() & 0xffffffff) == 2187323143 then
+                            if info:get_Valid() ~= true then
+                                reason = "invalid"
+                            elseif info:get_Mute() ~= false then
+                                reason = "muted"
+                            else
+                                ui.feedbackLog("sound_ready 2187323143 cue=" .. at)
+                                return
+                            end
+                            break
+                        end
+                    end
+                end
+                ui.feedbackLog("sound_missing 2187323143 cue=" .. at .. " reason=" .. reason)
+                return
+            end
+        end
+    end
+
+    function ui.updateFeedback()
+        if feedback.observe and feedback.soundCues[ig.mode] and not feedback.soundFailed then
+            local ok, err = pcall(soundTick)
+            if not ok then
+                feedback.soundFailed = true
+                note("Sound feedback unavailable " .. tostring(err))
+            end
+        end
+        local ok, err = pcall(readStop)
+        if not ok then
+            ig.run.noRate = true
+            note("Hit stop speed unavailable " .. tostring(err))
+        end
+    end
+    -- Two engine entry points can describe one physical effect. Observe both;
+    -- neither the number of callbacks nor the device setting proves motor output.
+    local function watchPad(method, tag)
+        sdk.hook(method, function(args)
+            if not (ig.ready and ig.enabled and ig.run) then return end
+            local ok, err = pcall(function()
+                if sdk.to_managed_object(args[4]) ~= ig.actor then return end
+                local f = actions.liveFrame()
+                if not f then return end
+                if not feedback.observe then return end
+                local pad = sdk.to_managed_object(args[2])
+                ui.feedbackLog("pad_request " .. tag .. " on=" .. tostring(pad:get_IsVibrationOn()), f)
+            end)
+            if not ok and not feedback.padError then
+                feedback.padError = true
+                note("Pad observer unavailable " .. tostring(err))
+            end
+        end, function(x) return x end)
+    end
+
+    function ui.bindFeedback()
+        feedback.padHooks = 0
+        local padOK, padError = pcall(function()
+            local td = sdk.find_type_definition("app.AppPadVibrationManager")
+            for _, fn in ipairs(td:get_methods()) do
+                if fn:get_name() == "requestVibration" and not fn:is_static() then
+                    local p = fn:get_param_types()
+                    if #p >= 2 and p[2]:get_full_name() == "via.GameObject" then
+                        local tag
+                        if #p == 2 and p[1]:get_full_name() == "app.motion_track.AppPadVibrationTrack" then tag = "track" end
+                        if #p == 5 and p[1]:get_full_name() == "System.Guid" then tag = "guid" end
+                        if tag then
+                            watchPad(fn, tag)
+                            feedback.padHooks = feedback.padHooks + 1
+                        end
+                    end
+                end
+            end
+        end)
+        if not padOK then note("Pad observer unavailable " .. tostring(padError)) end
+        -- Both the attack post-process and the hunter wrapper reach this method.
+        -- Observe only the final call, never request another stop from the script.
+        local stopHookOK, stopError = pcall(function()
+            local fn = assert(sdk.find_type_definition("app.mcHitStop"):get_method("startHitStop"))
+            local args = fn:get_param_types()
+            assert(not fn:is_static() and #args == 1 and args[1]:get_full_name() == "app.cHitStopParam")
+            sdk.hook(fn, function(a)
+                if not ig.ready or not ig.enabled or not feedback.observe or not ig.run or feedback.stopError then return end
+                local ok, err = pcall(function()
+                    local ctrl = sdk.to_managed_object(a[2])
+                    if ctrl:get_Owner() ~= ig.actor then return end
+                    local at = actions.liveFrame()
+                    if not at then return end
+                    local param = sdk.to_managed_object(a[3])
+                    local tag = param:get_field("EnumValue") & 0xffffffff
+                    ui.feedbackLog("stop " .. tostring(tag), at)
+                end)
+                if not ok then
+                    feedback.stopError = true
+                    note("Hit stop request unavailable " .. tostring(err))
+                end
+            end, function(x) return x end)
+        end)
+        if not stopHookOK then note("Hit stop hook unavailable " .. tostring(stopError)) end
+        ui.stopHookOK = stopHookOK
+    end
+    -- Both original actions (2/62 and 2/66) select Wp10 viewpoint 4.
+    -- Replace just the local host's EACH_ACTION request. Appending a second
+    -- request can consume one of four slots. A sequence track would raise priority.
+    function ui.bindCamera()
+        local function register()
+            local entry = assert(
+                sdk.find_type_definition("app.cHunterCameraRequest"):get_method(
+                    "requestActionAttachParam(app.WeaponDef.TYPE, System.Guid, app.CameraDef.ATTACH_PARAM_USER, System.Boolean)"
+                )
+            )
+            local catalog =
+                assert(sdk.find_type_definition("app.CameraUtil"):get_method("getWeaponAttachParamAsset(app.WeaponDef.TYPE)"))
+            local submit = assert(
+                sdk.find_type_definition("app.HunterCharacter"):get_method(
+                    "requestCameraAttachParam(app.user_data.CameraAttachParam, System.Int32, app.CameraDef.ATTACH_PARAM_USER)"
+                )
+            )
+            assert(not entry:is_static() and catalog:is_static() and not submit:is_static())
+            local function replace(args, fall)
+                if
+                    (sdk.to_int64(args[3]) & 0xffffffff) ~= 10
+                    or (sdk.to_int64(args[5]) & 0xffffffff) ~= 1
+                    or sdk.to_managed_object(args[2]) ~= ig.hunter:get_HunterContext():get_CameraRequest()
+                then
+                    return
+                end
+                local id = ig.hunter:get_BaseActionController():get_CurrentActionID()
+                local clip = fall and fall.clip or ig.mode
+                if
+                    sdk.get_native_field(id, AT, "_Category") ~= 2
+                    or sdk.get_native_field(id, AT, "_Index") ~= (fall and fall.host or ig.hostIndex)
+                    or ig.layerRef:get_MotionBankID() ~= 20
+                    or ig.layerRef:get_MotionID() ~= clip
+                then
+                    return
+                end
+                local asset = assert(catalog:call(nil, 10), "Missing Wp10 camera table")
+                local run = fall or ig.run
+                if not run.viewChecked then
+                    local view = asset:getViewpointParam(4)
+                    local offset = view:get_AttachOffset()
+                    assert(
+                        view:get_Fov() == 52 and math.abs(offset.x - 0.4) < 0.001 and offset.y == 1.5 and offset.z == 5,
+                        "Unexpected Wp10 viewpoint 4"
+                    )
+                    run.viewChecked = true
+                    if feedback.observe then log.info("[IG25] Air camera 20/" .. clip .. " view=4 user=1") end
+                end
+                submit:call(ig.hunter, asset, 4, 1)
+                return sdk.PreHookResult.SKIP_ORIGINAL
+            end
+            local active = true
+            sdk.hook(entry, function(args)
+                if
+                    not active
+                    or not ig.ready
+                    or not ig.enabled
+                    or not (ig.spinFall or ig.mode == 970 or ig.mode == 923 or actions.launches[ig.mode] or actions.flying(
+                        ig.mode
+                    ))
+                    or reframework:is_drawing_ui()
+                then
+                    return
+                end
+                local ok, result = pcall(replace, args, ig.spinFall)
+                if ok then return result end
+                active = false
+                note("Air camera disabled " .. tostring(result))
+            end, function(ret) return ret end)
+        end
+        local ok, err = pcall(register)
+        if not ok then note("Air camera unavailable " .. tostring(err)) end
+    end
+
+    -- Training readout and native HUD
+
+    -- The training panel is an aggregate, including simultaneous hits. It is not a per-hit result.
+    -- No game objects are cached by this observer. Read only on the local training-area path.
+    local function comboSample()
+        local mgr = sdk.get_managed_singleton("app.GUIManager")
+        local guide = mgr and mgr:get_ActionGuide()
+        if not guide or not guide:get_IsTrainingArea() then return end
+        local history = guide:get_ComboHistoryData()
+        if not history then return end
+        local ok, current = pcall(function() return history[0] end)
+        if not ok or not current then current = history:get_element(0) end
+        if not current then return end
+        local count = current:get_field("HitCnt")
+        local damage = current:get_field("DamageValue")
+        if
+            type(count) ~= "number"
+            or count < 0
+            or count > 1000000
+            or count % 1 ~= 0
+            or type(damage) ~= "number"
+            or damage ~= damage
+            or damage < 0
+            or damage > 1e10
+        then
+            return
+        end
+        local oldC, oldD = meter.count, meter.damage
+        meter.label = string.format("Training total: %d hits, %.2f damage", count, damage)
+        if count ~= oldC or damage ~= oldD then
+            local kind = not oldC and "baseline" or (count < oldC or damage < oldD) and "reset" or "change"
+            meter.count, meter.damage = count, damage
+            log.info(
+                string.format(
+                    "[IG25] Panel %s n=%d total=%.4f seq=%d run=%d clip=%d f=%.2f",
+                    kind,
+                    count,
+                    damage,
+                    meter.seq,
+                    ig.mode and meter.id or 0,
+                    ig.clip,
+                    ig.frame
+                )
+            )
+        end
+        return true
+    end
+
+    function ui.pollPanel()
+        if not ig.ready or not ig.enabled or not ig.hunter then return end
+        local now = os.clock()
+        if meter.next and now < meter.next then return end
+        local ok, readable = pcall(comboSample)
+        if ok and readable then
+            meter.next = now + 1 / 30
+            meter.retry = false
+        else
+            meter.next = now + 2
+            meter.count, meter.damage = nil, nil
+            meter.label = "Training total unavailable"
+            if not meter.retry then
+                meter.retry = true
+                log.info("[IG25] Panel unavailable " .. (ok and "no current data" or tostring(readable)))
+            end
+        end
+    end
+    -- Reuse the existing action-name text. Do not alter HUD visibility, input
+    -- graphics, action IDs, equipment, or the training damage history.
+    function ui.bindGuides()
+        local text = {
+            [12374] = {
+                "ブースト相殺大車輪",
+                "Boosted Offset Spiral",
+                "Spirale neutralisante d'ignition",
+                "Spirale di reazione accelerata",
+                "Boost: Gegenstoß-Spirale",
+                "Espiral interceptora ignificada",
+                "Сверхпарирующая спираль",
+                "Wzmocniona przełamująca spirala",
+                "Espiral Inibidora Ignescente",
+                "부스트 상쇄대차륜",
+                "增威消打大車輪",
+                "增幅抵消大车轮",
+                "دوران حلزوني مبطِل معزز",
+                "Espiral compensada igniciada",
+                "กงล้อปัดป้องเสริมพลัง",
+            },
+            [13536] = {
+                "猟虫連斬",
+                "Kinsect Slash Combo",
+                "Combo Attaque kinsecte",
+                "Combo fendente kinsetto",
+                "Kinsektenhieb-Combo",
+                "Combo de tajo de kinsecto",
+                "Комбо с ударом кинсекта",
+                "Kombinacja cięć kinsekta",
+                "Combo de Corte Kinseto",
+                "사냥벌레 연참",
+                "獵蟲連斬",
+                "猎虫连斩",
+                "ضربات متتالية لضربة كينسيكت",
+                "Combo de tajo de kinsecto",
+                "คอมโบฟันคินเซ็กต์",
+            },
+            [11141] = {
+                "操虫 【エキス採取】",
+                "Kinsect: Harvest Extract",
+                "Kinsecte : Extraction",
+                "Kinsetto: estrazione",
+                "Kinsekt: Extraktsammlung",
+                "Kinsecto: Extracción",
+                "Кинсект: сбор экстракта",
+                "Kinsekt: zebranie ekstraktu",
+                "Kinseto: Colher Extrato",
+                "조충【진액 채취】",
+                "操蟲【採集精華】",
+                "操虫 【采集精华】",
+                "حشرات كينسيكت: استخلاص الحصاد",
+                "Kinsecto: Extracción",
+                "คินเซ็กต์: เก็บสารสกัด",
+            },
+            [10456] = {
+                "飛円斬り",
+                "Tornado Slash",
+                "Tornade",
+                "Fendente ciclone",
+                "Tornadohieb",
+                "Tajo remolino",
+                "Удар-торнадо",
+                "Cięcie tornada",
+                "Corte Tornado",
+                "비원베기",
+                "飛圓斬",
+                "飞圆斩",
+                "ضربة قاطعة عاصفة",
+                "Tajo remolino",
+                "ฟันพายุหมุน",
+            },
+            [15894] = {
+                "飛天翔突",
+                "Rising Leaping Strike",
+                "Saut perçant ascendant",
+                "Colpo in salto ascendente",
+                "Aufsteigender Sturzschlag",
+                "Ataque en salto ascendente",
+                "Восходящий удар в прыжке",
+                "Atak w górę z wyskoku",
+                "Salto Perfurante Ascendente",
+                "비천상돌",
+                "飛天翔突",
+                "飞天翔突",
+                "ضربة واثبة لأعلى",
+                "Ataque en salto ascendente",
+                "ทะยานฟ้าจู่โจม",
+            },
+            [14422] = {
+                "飛天翔突",
+                "Rising Leaping Strike",
+                "Saut perçant ascendant",
+                "Colpo in salto ascendente",
+                "Aufsteigender Sturzschlag",
+                "Ataque en salto ascendente",
+                "Восходящий удар в прыжке",
+                "Atak w górę z wyskoku",
+                "Salto Perfurante Ascendente",
+                "비천상돌",
+                "飛天翔突",
+                "飞天翔突",
+                "ضربة واثبة لأعلى",
+                "Ataque en salto ascendente",
+                "ทะยานฟ้าจู่โจม",
+            },
+            [25885] = {
+                "操虫 【印当てⅠ】",
+                "Kinsect: Mark Target I",
+                "Kinsecte : Marquage de cible I",
+                "Kinsetto: marchia bersaglio I",
+                "Kinsekt: Ziel markieren I",
+                "Kinsecto: Marcar objetivo I",
+                "Кинсект: отметка цели I",
+                "Kinsekt: oznaczenie celu I",
+                "Kinseto: Marcar Alvo I",
+                "조충【마크 명중Ⅰ】",
+                "操蟲【標上印記Ⅰ】",
+                "操虫 【虫印标记Ⅰ】",
+                "حشرات كينسيكت: تحديد الهدف 1",
+                "Kinsecto: Marcar objetivo I",
+                "คินเซ็กต์: ชี้เป้า I",
+            },
+            [30212] = {
+                "操虫 【印当てⅡ】",
+                "Kinsect: Mark Target II",
+                "Kinsecte : Marquage de cible II",
+                "Kinsetto: marchia bersaglio II",
+                "Kinsekt: Ziel markieren II",
+                "Kinsecto: Marcar objetivo II",
+                "Кинсект: отметка цели II",
+                "Kinsekt: oznaczenie celu II",
+                "Kinseto: Marcar Alvo II",
+                "조충【마크 명중Ⅱ】",
+                "操蟲【標上印記Ⅱ】",
+                "操虫 【虫印标记Ⅱ】",
+                "حشرات كينسيكت: تحديد الهدف 2",
+                "Kinsecto: Marcar objetivo II",
+                "คินเซ็กต์: ชี้เป้า II",
+            },
+            [18386] = {
+                "飛円反転斬",
+                "Inverted Tornado Slash",
+                "Tornade inversée",
+                "Fendente ciclone invertito",
+                "Invertierter Tornadohieb",
+                "Tajo remolino inverso",
+                "Обратный удар-торнадо",
+                "Odwrócone cięcie tornada",
+                "Corte Tornado Invertido",
+                "비원반전참",
+                "飛圓反旋斬",
+                "飞圆反旋斩",
+                "ضربة قاطعة عاصفة معكوسة",
+                "Tajo remolino invertido",
+                "ฟันพายุหมุนหวนกลับ",
+            },
+            [30312] = {
+                "強化急襲斬り",
+                "Strong Descending Slash",
+                "Attaque descendante puissante",
+                "Fendente calante forte",
+                "Starker Sinkender Hieb",
+                "Tajo descendente fuerte",
+                "Мощный нисходящий удар",
+                "Silne opadające cięcie",
+                "Corte Descendente Forte",
+                "강화 급습 베기",
+                "強化急襲斬",
+                "强化急袭斩",
+                "ضربة قاطعة قوية لأسفل",
+                "Tajo descendente fuerte",
+                "หมุนตัวฟันลงรุนแรง",
+            },
+            [5083] = {
+                "急襲斬り",
+                "Descending Slash",
+                "Attaque descendante",
+                "Fendente calante",
+                "Sinkender Hieb",
+                "Tajo descendente",
+                "Нисходящий удар",
+                "Opadające cięcie",
+                "Corte Descendente",
+                "급습 베기",
+                "急襲斬",
+                "急袭斩",
+                "ضربة قاطعة لأسفل",
+                "Tajo descendente",
+                "หมุนตัวฟันลง",
+            },
+            [9764] = {
+                "移動連斬",
+                "Sidestep Slash Combo",
+                "Combo Attaque surprise",
+                "Combo taglio laterale",
+                "Seitwärtsschritthieb-Combo",
+                "Combo de tajo con paso lateral",
+                "Комбо ударов с шагом в сторону",
+                "Kombinacja cięć z uskokiem",
+                "Combo de Corte Avançado Lateral",
+                "이동 연참",
+                "移動連斬",
+                "移动连斩",
+                "مزيج ضربة قاطعة مع خطوة جانبية",
+                "Combo de tajo con paso lateral",
+                "คอมโบฟันหลบฉาก",
+            },
+        }
+        local guideIds = {
+            [908] = 12374,
+            [910] = 13536,
+            [915] = 11141,
+            [916] = 11141,
+            [920] = 10456,
+            [930] = 25885,
+            [931] = 30212,
+            [932] = 25885,
+            [933] = 25885,
+            [934] = 25885,
+            [956] = 30312,
+            [957] = 5083,
+            [962] = 9764,
+            [971] = 30212,
+            [972] = 30212,
+        }
+        for launch, air in pairs(actions.launches) do
+            guideIds[launch], guideIds[air] = 18386, 18386
+        end
+        local language = assert(sdk.find_type_definition("app.OptionUtil"):get_method("getTextLanguage()"))
+        -- The retail signal has no Gauge_RED. Attach one independent text element
+        -- to it so its parent still owns visibility, layout and HUD scaling.
+        local template, timer, screenId, failed
+        local function detach()
+            template = nil
+            if timer then
+                timer:remove()
+                timer, screenId = nil, nil
+            end
+        end
+        if re.on_script_reset then re.on_script_reset(detach) end
+        local function updateTimer(ptr)
+            local wait = ig.redWait
+            if not (ig.ready and ig.enabled and wait) then
+                detach()
+                return
+            end
+            local screen = sdk.to_managed_object(ptr)
+            if screen:get_field("_WeaponHandling") ~= ig.weapon then return end
+            local id = screen:get_address()
+            if timer and screenId ~= id then
+                detach()
+                return
+            end
+            if not timer then
+                if not template then return end
+                local signal = screen:get_field("_GUI"):get_View()
+                for part in ("RootWindow/PNL_All/PNL_Scale/PNL_Pat00/PNL_Signal/PNL_Signal1"):gmatch("[^/]+") do
+                    signal = assert(signal:call("getObject(System.String)", part), part)
+                end
+                timer = assert(template:duplicate("IGAscendance_RedSeconds"))
+                template = nil
+                screenId = id
+                if timer:get_Parent() then timer:remove() end
+                timer:set_ControlPoint(5)
+                timer:set_PageAlignment(5)
+                timer:set_LetterAlignment(5)
+                timer:set_Position(Vector3f.new(0, 32, 0))
+                local size = timer:get_FontSize()
+                size.w, size.h = 20, 20
+                timer:set_FontSize(size)
+                assert(signal:addChild(timer), "Cannot attach red timer")
+                timer:set_Visible(true)
+            end
+            timer:set_Message(("%.1fs"):format(wait.remaining))
+        end
+        function ui.redPanel(ptr)
+            if failed or not (ig.redWait or timer or template) then return end
+            local ok, err = pcall(updateTimer, ptr)
+            if not ok then
+                failed = true
+                log.info("[IG25] Red HUD disabled " .. tostring(err))
+                detach()
+            end
+        end
+        local last, original, shown
+        local function update(panel)
+            local parts = panel:get_field("_PlayerActionViewParts")
+            if not parts then return end
+            local label = parts:get_field("_Name")
+            if not label then return end
+            if ig.redWait and not timer and not failed then template = label end
+            local id = label:get_address()
+            local current = label:get_Message()
+            if last ~= id or current ~= shown then
+                -- The game has redrawn this field. Never restore over its new text.
+                last, original, shown = nil, nil, nil
+            end
+            local action
+            if
+                ig.ready
+                and ig.enabled
+                and ig.seen
+                and ig.bank == 20
+                and ig.mode == ig.clip
+                and parts:get_IsVisibleActionName()
+            then
+                action = guideIds[ig.mode]
+                if ig.mode == 923 or ig.mode == 924 or ig.mode == 970 then action = ig.boost > 0 and 14422 or 15894 end
+            end
+            if action then
+                local lang = language:call(nil)
+                if lang < 0 or lang >= 15 then return end
+                local name = text[action][lang + 1]
+                local b = not ig.queued and ig.triple and actions.route("b")
+                local pair = not ig.queued and actions.route("pair")
+                if b and (b[4] == "finish" or b[4] == "markB") then
+                    name = name
+                        .. (ig.mouseLabels and (lang == 11 and " → 右键 " or " → RMB ") or " → B ")
+                        .. text[18386][lang + 1]
+                elseif pair then
+                    local target = pair[4]
+                    local nextName = target == "rise" and (ig.boost > 0 and 14422 or 15894) or guideIds[target]
+                    if nextName then
+                        name = name
+                            .. (ig.mouseLabels and (lang == 11 and " → 左键+右键 " or " → LMB+RMB ") or " → Y+B ")
+                            .. text[nextName][lang + 1]
+                    end
+                end
+                if current ~= name then
+                    if not last then
+                        last, original = id, current
+                    end
+                    label:set_Message(name)
+                    shown = name
+                    if ig.run and not ig.run.guideShown then
+                        ig.run.guideShown = true
+                        note(("Action guide %d clip=%d lang=%d"):format(action, ig.mode, lang))
+                    end
+                end
+            elseif last then
+                label:set_Message(original)
+                last, original, shown = nil, nil, nil
+            end
+        end
+        -- Keep a UI binding failure isolated from the weapon controller.
+        local running = true
+        local method = assert(sdk.find_type_definition("app.GUI020014"):get_method("guiHudUpdate"))
+        sdk.hook(method, function(args)
+            local needsLabel = ig.redWait and not timer and not failed
+            if running and (last or (ig.ready and ig.enabled and (ig.mode or needsLabel))) then
+                thread.get_hook_storage().igGuide = args[2]
+            end
+        end, function(ret)
+            local storage = thread.get_hook_storage()
+            local ptr = storage.igGuide
+            storage.igGuide = nil
+            if ptr then
+                local ok, err = pcall(update, sdk.to_managed_object(ptr))
+                if not ok then
+                    running = false
+                    log.info("[IG25] Native action-name binding disabled: " .. tostring(err))
+                end
+            end
+            return ret
+        end)
+    end
+    -- GUI025000 has no retail controller. Drive its native view from the same
+    -- gauge and timer as the weapon. GUI020027 is the retail kinsect HUD.
+    ig.boostHud = true
+
+    local function bindBoostPanel()
+        local visible, object, gui, params, phase, prior, extensions, hit, scar, drawValues
+        local go = assert(sdk.find_type_definition("via.GameObject"))
+        local create = assert(go:get_method("create(System.String)"))
+        local destroy = assert(go:get_method("destroy(via.GameObject)"))
+        local function clear()
+            if object and object:get_Valid() then destroy:call(nil, object) end
+            object, gui, params, phase, drawValues = nil, nil, nil, nil, nil
+        end
+        -- GUI025000's delayed values and controller guides belong to this panel.
+        -- Combat always consumes the underlying gauge and remaining time.
+        local function child(node, path)
+            for part in path:gmatch("[^/]+") do
+                node = assert(node:call("getObject(System.String)", part), "Missing boost control " .. part)
+            end
+            return node
+        end
+
+        local function bindKeys(view)
+            local guides = child(view, "RootWindow/PNL_All/PNL_Scale/PNL_Pat00/PNL_Guide")
+            local padIcons = assert(sdk.find_type_definition("app.GUIIconPad.ICON"))
+            local keyIcons = assert(sdk.find_type_definition("app.GUIIconMkb.ICON"))
+            local device = assert(sdk.find_type_definition("ace.GUIDef.INPUT_DEVICE"))
+            local pad = device:get_field("PAD"):get_data(nil)
+            local keyboard = device:get_field("KEYBOARD"):get_data(nil)
+            local mouse = device:get_field("MOUSE"):get_data(nil)
+            local function show(item, on)
+                item:set_Visible(on)
+                item:set_ForceInvisible(not on)
+            end
+            local function row(n, buttons, names, key)
+                local group = "PNL_Guide0" .. n
+                local panel = child(guides, group .. "/" .. group .. "_LChange")
+                show(child(panel, "PNL_Text0" .. n), false)
+                local keys = child(panel, "PNL_GuideButtons0" .. buttons)
+                local slots = {}
+                for i, label in ipairs(names) do
+                    local slot = child(keys, "PNL_ref_Key_S0" .. (i - 1))
+                    local icon = child(slot, "PNL_Icon00")
+                    show(child(icon, "tex_on00"), false)
+                    local t = { slot = slot, texture = child(icon, "tex_key00"), pad = padIcons:get_field(label):get_data(nil) }
+                    if i == 1 then
+                        t.keyboard = keyIcons:get_field(key):get_data(nil)
+                    else
+                        t.plus = child(keys, i == 2 and "PNL_ref_Key_S_add" or "PNL_ref_Key_S_add1")
+                        local symbols = child(t.plus, "PNL_Icon00")
+                        show(child(symbols, "tex_plus"), true)
+                        show(child(symbols, "txt_or"), false)
+                        show(child(symbols, "tex_twoway"), false)
+                    end
+                    slots[i] = t
+                end
+                return function(controller, seq)
+                    for i, t in ipairs(slots) do
+                        show(t.slot, controller or i == 1)
+                        if t.plus then show(t.plus, controller) end
+                        if controller or i == 1 then
+                            t.texture:set_UVSequenceNo(seq)
+                            t.texture:set_UVPatternNo(controller and t.pad or t.keyboard)
+                        end
+                    end
+                end
+            end
+            local activate = row(0, 0, { "L3", "R3" }, "KB_G")
+            local attack = row(1, 2, { "R1", "R_UP", "R_RIGHT" }, "KB_Z")
+            local sequence, lastDevice, on, action
+            return function()
+                local manager = assert(sdk.get_managed_singleton("app.GUIManager"))
+                local input = manager:get_LastInputDeviceIgnoreMouseMove()
+                local controller = input == pad
+                local available = controller or input == keyboard or input == mouse
+                if available then
+                    local seq = manager:convertFuncToIconUVSequence(input)
+                    if seq ~= sequence or input ~= lastDevice then
+                        activate(controller, seq)
+                        attack(controller, seq)
+                        sequence, lastDevice = seq, input
+                    end
+                end
+                local sticks = available and ig.stickGuide()
+                local wheel = available and actions.route("boost") ~= nil
+                if on ~= sticks then
+                    params.State_Guide00:set_ValueState(sticks and "FADE_IN" or "FADE_OUT")
+                    on = sticks
+                end
+                if action ~= wheel then
+                    params.State_Guide01:set_ValueState(wheel and "FADE_IN" or "FADE_OUT")
+                    action = wheel
+                end
+            end
+        end
+
+        local function bindValues()
+            local delay = assert(params.Time_Gauge:get_ValueFloat())
+            local function slider(value)
+                local native = assert(sdk.create_instance("app.WeaponGUIHudBase.cGaugeValue"))
+                native:call(".ctor")
+                native:init(delay, value)
+                return native
+            end
+            local energy = slider(ig.gauge)
+            local function percent() return 100 * math.max(0, ig.boost) / gain.limit end
+            local time = slider(percent())
+            local view = assert(gui:get_View())
+            local root = "RootWindow/PNL_All/PNL_Scale/PNL_Pat00/"
+            local consume = child(view, params.Path_State_Consume:get_ValueString())
+            local recovery = child(view, root .. "PNL_GaugeAll/PNL_GaugeMain/PNL_GaugeParts00/PNL_GaugeMain00/PNL_BoostHeal")
+            local extension = child(view, root .. "PNL_Symbol/PNL_TimerHeal")
+            local function pulse(control, state, clip)
+                if clip == "HEAL" and control:get_PlayState() ~= "DEFAULT" then return end
+                control:set_PlayFrame(0.0)
+                state:set_ValueState(clip)
+            end
+            local drawKeys
+            local function keys()
+                if not drawKeys then drawKeys = bindKeys(view) end
+                drawKeys()
+            end
+            return function()
+                local dt = ig.actor:get_Transform():get_DeltaTime() / 60
+                energy:setTargetValue(ig.gauge)
+                time:setTargetValue(percent())
+                energy:update(dt)
+                time:update(dt)
+                local timer = time:get_Value()
+                params.Gauge_Current:set_ValueFloat(energy:get_Value())
+                params.Gauge_Timer:set_ValueFloat(timer)
+                local nextPhase = combat.boosting() and "BOOST" or ig.gauge >= cost and "ACTIVE" or "CHARGE"
+                if phase then
+                    if ig.gauge < prior then pulse(consume, params.State_Consume, "CONSUME") end
+                    if gain.extensions > extensions then pulse(extension, params.State_TimerHeal, "HEAL") end
+                    if ig.gauge > prior and (hit ~= gain.hitUntil or scar ~= gain.scarUntil) then
+                        pulse(recovery, params.State_GaugeHeal, "HEAL")
+                    end
+                end
+                if phase ~= nextPhase then
+                    params.State_GaugeMode:set_ValueState(phase and "TO" .. nextPhase or nextPhase)
+                    phase = nextPhase
+                    log.info(("[IG25] Boost HUD %s gauge=%.2f timer=%.2f"):format(phase, ig.gauge, timer))
+                end
+                prior, extensions, hit, scar = ig.gauge, gain.extensions, gain.hitUntil, gain.scarUntil
+                if keys then
+                    local ok, result = pcall(keys)
+                    if not ok then
+                        log.info("[IG25] Boost guides disabled " .. tostring(result))
+                        params.State_Guide00:set_ValueState("DISABLE")
+                        params.State_Guide01:set_ValueState("DISABLE")
+                        keys = nil
+                    end
+                end
+            end
+        end
+
+        local function update()
+            local show = visible and ig.boostHud and ig.enabled and ig.ready
+            visible = false
+            if object and not object:get_Valid() then clear() end
+            if not show then
+                if object then
+                    if not ig.hunter or not ig.enabled or not ig.boostHud then
+                        clear()
+                    else
+                        object:set_DrawSelf(false)
+                    end
+                end
+                return
+            end
+            if not object then
+                local resource = assert(
+                    sdk.create_resource("via.gui.GUIResource", "GUI/ui020000/ui025000/ui025000.gui"),
+                    "IGBoostHUD.pak missing GUI025000"
+                )
+                local holder = assert(resource:create_holder("via.gui.GUIResourceHolder"))
+                object = assert(create:call(nil, "IGAscendance_BoostHUD"))
+                object:set_DrawSelf(false)
+                gui = assert(object:call("createComponent(System.Type)", sdk.typeof("via.gui.GUI")))
+                gui:set_RenderOutputID(1)
+                gui:set_RenderTargetClear(true)
+                gui:set_Asset(holder)
+                log.info("[IG25] Boost HUD loading GUI025000")
+            end
+            if not gui:get_Ready() then return end
+            if not params then
+                params = {}
+                for _, name in ipairs({
+                    "Gauge_Max",
+                    "Gauge_Threshold",
+                    "Gauge_Current",
+                    "Gauge_Timer",
+                    "State_GaugeMode",
+                    "State_All",
+                    "State_Guide00",
+                    "State_Guide01",
+                    "State_GaugeHeal",
+                    "State_TimerHeal",
+                    "State_Consume",
+                    "Num_AddTimer",
+                    "Time_Gauge",
+                    "Path_State_Consume",
+                }) do
+                    params[name] = assert(gui:call("findParameterVariable(System.String)", name), name)
+                end
+                params.Gauge_Max:set_ValueFloat(600)
+                params.Gauge_Threshold:set_ValueFloat(cost)
+                -- IG has one main timer. Do not show the authoring preview's two
+                -- secondary timers or its unbound action-guide button placeholders.
+                params.Num_AddTimer:set_ValueUnsignedInt(0)
+                params.State_Guide00:set_ValueState("DISABLE")
+                params.State_Guide01:set_ValueState("DISABLE")
+                params.State_All:set_ValueState("SELECT")
+                drawValues = bindValues()
+                log.info("[IG25] Boost HUD bound GUI025000")
+            end
+            drawValues()
+            object:set_DrawSelf(true)
+        end
+        re.on_script_reset(clear)
+        local fn = assert(sdk.find_type_definition("app.GUI020027"):get_method("weaponGUIHudVisibleUpdate"))
+        sdk.hook(fn, function(args)
+            visible = true
+            ui.redPanel(args[2])
+        end, function(ret) return ret end)
+        re.on_pre_application_entry("UpdateBehavior", function()
+            if ig.boostHudError then return end
+            local ok, why = pcall(update)
+            if not ok then
+                ig.boostHudError = tostring(why)
+                log.info("[IG25] Boost HUD disabled " .. ig.boostHudError)
+                clear()
+            end
+        end)
+    end
+
+    function ui.bindGauge()
+        local ok, why = pcall(bindBoostPanel)
+        if not ok then
+            ig.boostHudError = tostring(why)
+            log.info("[IG25] Boost HUD disabled " .. ig.boostHudError)
+        end
+    end
+
+    -- Optional diagnostics and REFramework settings
+    function ui.drawDebug()
+        if ig.ready and ig.enabled and ig.debugText and draw and draw.text then
+            local prompt = ig.mode and ("EX " .. (ig.mode - 900) .. "  " .. math.floor(ig.frame) .. "f") or "RB+Y+B"
+            if actions.flying(ig.mode) then
+                prompt = prompt .. (ig.run.lift and "  Air" or ig.run.launched and "  Takeoff" or "  Ground only")
+            end
+            if ig.queued and ig.queued.waitB and not ig.queued.released then
+                prompt = prompt .. "  B held"
+            elseif ig.queued and ig.queued.key == "groundCharge" then
+                prompt = prompt .. (ig.queued.rule[4] == "rise" and "  queued rise" or "  queued hold")
+            elseif ig.queued then
+                prompt = prompt .. "  queued " .. ig.queued.key
+            elseif ig.mode and ig.seen and actions.edges[ig.mode] then
+                local hints = {}
+                for _, key in ipairs({ "y", "b", "pair", "boost" }) do
+                    if actions.route(key) then
+                        hints[#hints + 1] = ({ y = "Y", b = "B", pair = "Y+B", boost = "RB+Y+B" })[key]
+                    end
+                end
+                if #hints > 0 then prompt = prompt .. "  > " .. table.concat(hints, " / ") end
+            elseif not ig.mode and not ig.expect then
+                if actions.route("pair") then prompt = prompt .. " / Y+B" end
+                if actions.route("b") then prompt = prompt .. " / tap B" end
+            end
+            if not ig.mode and not ig.expect and ig.cool >= 0 then
+                prompt = string.format("Boost cooldown %.1fs", ig.cool)
+            elseif actions.sheathed() and not ig.expect and ig.gauge >= cost then
+                prompt = "Sheathed: RB+Y+B"
+            elseif not ig.mode and not ig.expect and ig.gauge < cost then
+                prompt = actions.route("pair") and "Y+B | Boost needs 200" or "Boost needs 200"
+            end
+            local order = actions.order()
+            if
+                pierce.enabled
+                and order
+                and ig.seen
+                and mask.RT
+                and ig.frame >= order[1]
+                and ig.frame < order[3]
+                and not ig.queued
+                and not ig.expect
+            then
+                prompt = prompt .. " | RT+Y"
+            end
+            local window = mark.enabled and mask.RT and actions.markWindow()
+            if window and ig.frame >= window[1] and ig.frame < window[3] and not ig.queued and not ig.expect then
+                prompt = prompt .. (mark.tap and " | RT queued" or " | tap RT")
+            end
+            if ig.passiveWindow() then prompt = prompt .. " | RB boost" end
+            if ig.mouseLabels then
+                prompt = prompt
+                    :gsub("RB%+Y%+B", "Z")
+                    :gsub("Y%+B", "LMB+RMB")
+                    :gsub("RT%+Y", "R+LMB")
+                    :gsub("%f[%w]RT%f[%W]", "R")
+                    :gsub("RB boost", "Shift / G boost")
+                    :gsub("%f[%w]Y%f[%W]", "LMB")
+                    :gsub("%f[%w]B%f[%W]", "RMB")
+            end
+            local extract = ig.triple and "Triple ON" or ig.red and "Red ON" or "Triple OFF"
+            if ig.redWait then extract = extract .. string.format(" | Red %.1fs", ig.redWait.remaining) end
+            if ig.run and ig.run.lastParry then
+                prompt = prompt .. " | " .. (ig.run.parryWon and "SUCCESS" or ig.parryNames[ig.run.lastParry])
+            end
+            pcall(
+                draw.text,
+                string.format(
+                    "IG " .. ig.version .. " | Gauge %d/600 (%d) | %s | %s | Boost %.1fs",
+                    math.floor(ig.gauge),
+                    math.floor(ig.gauge / cost),
+                    prompt,
+                    extract,
+                    math.max(0, ig.boost)
+                ),
+                32,
+                115,
+                0xFFFFFFFF
+            )
+            if ig.area == "field" or gain.enabled then
+                local now = os.clock()
+                if gain.hitLabel and now < gain.hitUntil then pcall(draw.text, gain.hitLabel, 32, 141, 0xFFFFFFFF) end
+                if gain.scarLabel and now < gain.scarUntil then pcall(draw.text, gain.scarLabel, 32, 166, 0xFFFFFFFF) end
+            end
+        end
+    end
+
+    function ui.drawMenu()
+        if imgui.tree_node("IG Ascendance " .. ig.version) then
+            local _, v = imgui.checkbox("Enable controller and keyboard/mouse routes", ig.enabled)
+            ig.enabled = v
+            if ig.keyError then
+                imgui.text("Keyboard/mouse disabled. See log.")
+            else
+                imgui.text("Z: boost action   G: activate boost   R: mark   LMB+RMB / Mouse 5: dual attack")
+            end
+            _, ig.nativeHolds = imgui.checkbox("Use retail hold actions", ig.nativeHolds)
+            if ig.riseHook then
+                _, ig.riseRates = imgui.checkbox("Rising attack charge and step rates", ig.riseRates)
+            end
+            _, ig.smooth = imgui.checkbox("Source motion blends", ig.smooth)
+            imgui.text("IGGallery uses native weapon effects, camera and vibration tracks")
+            _, feedback.observe = imgui.checkbox("Log hit feedback", feedback.observe)
+            if not feedback.observe and feedback.slow then
+                ui.stopSpan("disabled")
+                feedback.slow = false
+                feedback.low = nil
+            end
+            _, pierce.enabled = imgui.checkbox("Boosted pierce (tornado)", pierce.enabled)
+            if ig.dustError then
+                imgui.text("Kinsect dust unavailable. See log.")
+            else
+                _, pierce.powder = imgui.checkbox("Boosted pierce dust (retail clouds)", pierce.powder)
+            end
+            if not ig.dustError then
+                _, pierce.burst = imgui.checkbox("Nearby dust ignition and local hit rules", pierce.burst)
+            end
+            if not ig.dustError then
+                _, pierce.stack = imgui.checkbox("Kinsect dust levels (auto and pierce)", pierce.stack)
+            end
+            _, mark.enabled = imgui.checkbox("Directional marking and RT follow-up", mark.enabled)
+            _, ig.boostHud = imgui.checkbox("Native boost gauge", ig.boostHud)
+            if ig.boostHudError then imgui.text("Boost HUD unavailable. See log.") end
+            _, ig.debugText = imgui.checkbox("IG debug text", ig.debugText)
+            _, ig.recallEnabled = imgui.checkbox("Kinsect recall (idle only)", ig.recallEnabled)
+            if ig.area == "training" then
+                _, gain.enabled = imgui.checkbox("Training meter: hit and raw wound gains", gain.enabled)
+                _, ig.autoRefill = imgui.checkbox("Practice: refill after recovery", ig.autoRefill)
+            end
+            imgui.text(ig.status)
+            imgui.text(ig.inputSource .. " | " .. ig.last)
+            imgui.text("RB+Y+B: boost. Boosted Y+B: red EX57, triple EX56.")
+            imgui.text("Mid-action boost during spin or charged slash | RB or L3+R3")
+            imgui.text("Cost 200 per charge | " .. math.floor(ig.gauge) .. " / 600 | AttackPost " .. ig.hits)
+            if ig.area == "training" and imgui.button("Refill training gauge") and not ig.mode and not ig.expect then
+                ig.gauge = 600
+                note("Manual refill")
+            end
+            imgui.text(
+                string.format(
+                    "Gauge %.3f | extensions %d/3 | wound source %s",
+                    ig.gauge,
+                    gain.extensions,
+                    gain.key and "ready" or "unavailable"
+                )
+            )
+            if ig.area == "training" then
+                imgui.text(meter.label)
+                imgui.text("Panel totals include other hits. No scripted damage.")
+            end
+            imgui.tree_pop()
+        end
+    end
+end

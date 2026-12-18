@@ -1,0 +1,1373 @@
+-- IG Ascendance | Insect Glaive, retail build 26623353.
+-- One session per script load. Module factories close over this table, never a previous hunter.
+-- category/actionIndex identify the controller action. bank/clip/frame identify the animation.
+-- mode is the active custom move. expect tracks a requested action until the controller confirms it.
+-- pressed is the latest input. queued retains an accepted input until its window opens.
+local ig = {
+    version = "0.5.0-dev",
+    actions = {},
+    combat = {},
+    ui = {},
+    enabled = true,
+    debugText = false,
+    status = "Waiting for local hunter",
+    last = "Ready",
+    ready = false,
+    triple = false,
+    red = false,
+    autoRefill = false,
+    recallEnabled = true,
+    frame = 0,
+    prior = 0,
+    clip = 0,
+    category = 0,
+    actionIndex = 0,
+    bank = 0,
+    age = 0,
+    seen = false,
+    second = false,
+    active = false,
+    spinIntro = false,
+    buttons = 0,
+    inputSource = "HID",
+    clearNext = false,
+    boost = 0,
+    cool = -1,
+    gauge = 600,
+    hits = 0,
+    cost = 200,
+    meter = { id = 0, seq = 0, label = "Waiting for combo data" },
+    gain = { limit = 24, extensions = 0, scars = {}, seen = {}, enabled = true },
+    mark = { enabled = true },
+    pierce = { enabled = true, powder = true, burst = true, stack = true, entries = 0 },
+    feedback = { observe = true },
+    mask = {},
+    actionType = sdk.find_type_definition("ace.ACTION_ID"),
+    nativeHolds = true,
+    smooth = true,
+    capable = false,
+    aim = false,
+}
+local actions, combat, ui = ig.actions, ig.combat, ig.ui
+local AT, mask, meter, gain = ig.actionType, ig.mask, ig.meter, ig.gain
+local feedback, mark, pierce, cost = ig.feedback, ig.mark, ig.pierce, ig.cost
+local MT = sdk.typeof("via.motion.Motion")
+local PT = sdk.find_type_definition("via.hid.GamePad")
+local DT = sdk.find_type_definition("via.hid.GamePadDevice")
+for _, f in ipairs(sdk.find_type_definition("via.hid.GamePadButton"):get_fields()) do
+    if f:is_static() then
+        local name = ({
+            LStickPush = "L3",
+            RStickPush = "R3",
+            RUp = "Y",
+            RRight = "B",
+            RTrigTop = "RB",
+            RTrigBottom = "RT",
+            LTrigBottom = "LT",
+            RDown = "A",
+            RLeft = "X",
+            Y = "Y",
+            B = "B",
+            RB = "RB",
+        })[f:get_name()]
+        if name then mask[name] = math.tointeger(f:get_data(nil)) end
+    end
+end
+
+local function meterReset()
+    meter.count, meter.damage, meter.next, meter.retry = nil, nil, nil, nil
+    meter.label = "Waiting for combo data"
+end
+
+local function note(s)
+    ig.last = s
+    log.info("[IG25] " .. s)
+end
+
+local function clearGain()
+    gain.extensions, gain.scars, gain.seen = 0, {}, {}
+    gain.hitLabel, gain.scarLabel = nil, nil
+    gain.key, gain.lastSeq, gain.nextKey = nil, nil, nil
+end
+
+local function single(x) return (string.unpack("f", string.pack("f", x))) end
+
+function ig.reset()
+    ig.passive = nil
+    ig.airAim = nil
+    ig.toggleReset()
+    ig.spinFall, ig.landFrom, ig.landResult = nil, nil, nil
+    if ig.run then
+        local run = ig.run
+        local t = run.travel
+        if t and t.n > 1 then
+            note(
+                string.format(
+                    "Travel run=%d ex=%d F%.2f-%.2f samples=%d raw=%.5f world=%.5f flat=%.5f peak=%.4f yaw=%.2f",
+                    run.id,
+                    ig.mode - 900,
+                    t.first,
+                    run.last,
+                    t.n,
+                    t.raw,
+                    t.world,
+                    t.flat,
+                    t.peak,
+                    t.yaw
+                )
+            )
+        end
+        note(
+            string.format(
+                "Exit run=%d ex=%d part=%d F%.2f contacts=%d parry=%s lastSignal=%s",
+                run.id,
+                ig.mode - 900,
+                run.part,
+                run.last,
+                run.contacts,
+                run.parryWon and "SUCCESS" or ig.parryNames[run.lastParry] or "unobserved",
+                ig.parryNames[run.lastParry] or "unobserved"
+            )
+        )
+    end
+    ig.run = nil
+    ui.stopSpan("interrupted")
+    feedback.slow, feedback.low = false, nil
+    ig.recall, ig.shot = nil, nil
+    mark.press, mark.tap = nil, nil
+    ig.prevIdx, ig.prevClip, ig.spinIntro, ig.hostIndex = nil, nil, false, nil
+    ig.active = false
+    ig.mode, ig.expect, ig.queued, ig.pressed = nil, nil, nil, nil
+    ig.seen, ig.age, ig.second, ig.prior = false, 0, false, 0
+end
+
+local function leave()
+    combat.endEvade(true)
+    ig.baseController = nil
+    ig.settingClip, ig.settingLevel = nil, nil
+    ig.diveParry, ig.prevDiveParry = nil, nil
+    ig.passiveArmor, ig.stickInput = nil, nil
+    ig.aimCount, ig.inAim = 0, false
+    ig.insectPass = nil
+    ig.flightPending, ig.insectFlight = nil, nil
+    ig.resume = true
+    ig.redWait = nil
+    ig.dust, ig.clouds, ig.ignitions = nil, nil, nil
+    ig.capable, ig.boundWeapon, ig.actor, ig.aim, ig.dodgeDown = false, nil, nil, false, nil
+    ig.yAt, ig.bAt = nil, nil
+    pierce.entered, pierce.clip, pierce.lastRequest = nil, nil, nil
+    if ig.hunter then
+        if ig.area == "training" then ig.gauge = 600 end
+        meterReset()
+        clearGain()
+    end
+    ig.reset()
+    ig.ready, ig.hunter, ig.locked, ig.clearNext, ig.layerRef = false, nil, false, false, nil
+    ig.boost, ig.cool, ig.buttons, ig.lastNativeHold = 0, -1, 0, nil
+    ig.weapon, ig.armed, ig.area = nil, nil, nil
+end
+
+function ig.failure(err)
+    note("Stopped: " .. tostring(err))
+    ig.enabled = false
+    leave()
+end
+
+local function guarded(fn, ...)
+    local ok, e = pcall(fn, ...)
+    if not ok then ig.failure(e) end
+end
+ig.note, ig.single, ig.guarded = note, single, guarded
+
+-- Read hunter state and capture input
+local function read(dev, k)
+    local ok, v = pcall(dev.call, dev, "get_" .. k)
+    if not ok or v == nil then v = sdk.call_native_func(dev, DT, "get_" .. k) end
+    return assert(math.tointeger(v))
+end
+
+function ig.readSource(layer)
+    local ctrl = ig.hunter:get_BaseActionController()
+    ig.baseController = ctrl
+    local a = ctrl and ctrl:get_CurrentActionID()
+    if not a then return end
+    ig.category, ig.actionIndex = sdk.get_native_field(a, AT, "_Category"), sdk.get_native_field(a, AT, "_Index")
+    ig.bank, ig.clip, ig.frame = layer:get_MotionBankID(), layer:get_MotionID(), layer:get_Frame()
+    return true
+end
+
+function ig.describeAction()
+    return string.format(
+        "%d/%d  %d/%d  F%.1f  Triple %s  Boost %.1f  Red %s",
+        ig.category,
+        ig.actionIndex,
+        ig.bank,
+        ig.clip,
+        ig.frame,
+        ig.triple and "ON" or "OFF",
+        math.max(0, ig.boost),
+        ig.red and "ON" or "OFF"
+    )
+end
+-- X618c90_common and X617c40_common share the two sheathe windows.
+-- X75c960_common watches wpSub/22 during slinger fire and requests aim idle.
+do
+    local pending, run, disabled
+    local held, keep = false, 0
+    local groups = { [900] = 0x1e73a5c2c6d3e, [901] = 0x1ec4bab1e43fd, [904] = 0x1e5f377b85481, [905] = 0x1eefad50898f6 }
+    local function window()
+        if ig.category ~= 1 or ig.bank ~= 20 or ig.frame < 0 then return false end
+        if ig.actionIndex == 157 then return ig.clip == 700 and (ig.frame < 10 or ig.frame >= 75) end
+        return ig.frame < 15 and ((ig.actionIndex == 10 and ig.clip == 2) or (ig.actionIndex == 11 and ig.clip == 3))
+    end
+    function ig.stickGuide()
+        if disabled or not mask.L3 or not mask.R3 or combat.boosting() then return false end
+        return ig.passiveWindow() ~= nil
+            or (not run and not pending and not ig.expect and not ig.mode and ig.gauge >= cost and ig.cool < 0 and window())
+    end
+    function ig.toggleCapture(downMask, raw, command)
+        if pending and pending.src == 157 and (raw & (mask.L3 | mask.R3)) ~= (mask.L3 | mask.R3) then pending = nil end
+        if command then return end
+        local pair = mask.Y | mask.B
+        held = (raw & pair) == pair
+        if not held then
+            keep = 0
+        elseif ig.resume or ig.buttons == -1 then
+            keep = 1
+        end
+        if
+            disabled
+            or run
+            or pending
+            or ig.expect
+            or ig.mode
+            or ig.pressed
+            or ig.queued
+            or ig.locked
+            or ig.resume
+            or ig.buttons == -1
+            or not mask.L3
+            or not mask.R3
+        then
+            return
+        end
+        local full = pair | mask.RB
+        local failed = raw == full and ig.gauge < cost
+        local sticks = mask.L3 | mask.R3
+        if not failed and ((raw & sticks) ~= sticks or ig.gauge < cost or ig.cool >= 0) then return end
+        if not ig.readSource(ig.layerRef) or not window() then return end
+        if ig.actionIndex == 157 then
+            -- 6311 checks both held sticks. Allow sustained aim but leave
+            -- competing shot, attack and dodge commands to the earlier nodes.
+            if failed or (raw ~= sticks and (not mask.LT or raw ~= (sticks | mask.LT))) then return end
+        elseif not failed and (raw ~= sticks or (downMask & sticks) ~= sticks) then
+            return
+        end
+        pending = { src = ig.actionIndex, clip = failed and 904 or 900 }
+    end
+
+    local function owns(s, index, clip)
+        local layer = s:getSubMotionLayer(index)
+        if not layer:get_TreeEmpty() and layer:get_MotionBankID() == 20 and layer:get_MotionID() == clip then return layer end
+    end
+    local function spend(reason)
+        run.spent = true
+        combat.startBoost()
+        ig.gauge = math.max(0, ig.gauge - cost)
+        note("Boost sub committed " .. reason .. " gauge=" .. math.floor(ig.gauge))
+    end
+    function ig.toggleReset(interrupted)
+        local r = run
+        if interrupted and r and r.confirmed and r.clip == 900 and not r.spent then spend("exit") end
+        pending, run = nil, nil
+        if not r then return end
+        local mgr = sdk.get_managed_singleton("app.PlayerManager")
+        local player = mgr and mgr:getMasterPlayer()
+        if not player or player:get_Character() ~= ig.hunter then return end
+        local s = ig.hunter:get_field("_HunterMotionSupporter")
+        if owns(s, 0, r.clip + 1) then s:subMotionToEmpty(0) end
+        if owns(s, 1, r.clip) then s:subMotionToEmpty(1) end
+    end
+
+    -- Match the seven-argument submotion constructor's fields explicitly.
+    -- The retail .ctor thunk expects a boxed value. Pass an unboxed detail
+    -- to the motion supporter and construct only its reference-type rates.
+    local function detail(i, clip)
+        local td = sdk.find_type_definition("app.HUNTER_MOTION_SUB_SET_DETAIL")
+        local data = ValueType.new(td)
+        local function set(key, v) sdk.set_native_field(data, td, "<" .. key .. ">k__BackingField", v) end
+        local rate = assert(sdk.create_instance("app.HUNTER_MOVING_BLEND_RATE"))
+        rate:call(".ctor(System.Single)", i == 0 and 1.0 or 0.0)
+        set("SubLayerIndex", i)
+        set("MotionGroupSetID", groups[clip])
+        set("BlendRate", 1.0)
+        set("BlendRateMoveSpeed", i == 0 and 1.0 or 2.0)
+        set("MovingBlendRate", rate)
+        set("ObserveActionChange", true)
+        set("BlendZeroStartWhenMotionEmpty", true)
+        set("Dir", -1)
+        set("UseForcedStartBlendRate", i == 0)
+        set("OverwriteForcedStartBlendRate", 1.0)
+        local mt = sdk.find_type_definition("ace.MOTION_SET_DETAIL")
+        local ft = mt:get_field("StartFrame"):get_type()
+        local nt = td:get_field("<MotSetDetail>k__BackingField"):get_type()
+        local motion, start, opt = ValueType.new(mt), ValueType.new(ft), ValueType.new(nt)
+        sdk.set_native_field(start, ft, "_HasValue", true)
+        sdk.set_native_field(start, ft, "_Value", 0.0)
+        sdk.set_native_field(motion, mt, "StartFrame", start)
+        sdk.set_native_field(opt, nt, "_HasValue", true)
+        sdk.set_native_field(opt, nt, "_Value", motion)
+        set("MotSetDetail", opt)
+        return data
+    end
+    local function free(s, r)
+        if r.src == 157 then
+            -- The two upper trees are 3 and 8. getSubMotionLayer selects
+            -- only one family, so its two indices cannot test this gate.
+            local motion = ig.actor:getComponent(MT)
+            if not motion:getLayer(3):get_TreeEmpty() or not motion:getLayer(8):get_TreeEmpty() then return false end
+        end
+        return s:getSubMotionLayer(0):get_TreeEmpty() and s:getSubMotionLayer(1):get_TreeEmpty()
+    end
+    local function start(s, r)
+        run = r
+        s:startLinkedMotion_HunterSubActionCore(r.upper, nil, false)
+        s:startLinkedMotion_HunterSubActionCore(r.full, nil, false)
+    end
+    local function update(layer)
+        local s = ig.hunter:get_field("_HunterMotionSupporter")
+        if run then
+            local upper, full = owns(s, 0, run.clip + 1), owns(s, 1, run.clip)
+            local host = run.slingHost and ig.actionIndex == run.slingHost
+                or not run.slingHost and (ig.actionIndex == 14 or ig.actionIndex == 15)
+            local interrupted = not full or not upper or ig.bank ~= 20 or ig.category ~= 1 or not host or ig.mode or ig.expect
+            if not run.confirmed then
+                if interrupted then
+                    ig.toggleReset()
+                    note("Boost sub not confirmed")
+                    return
+                end
+                run.confirmed = true
+                if run.clip == 900 then
+                    ig.cool = 1.25
+                    if ig.actionIndex == 14 and ig.clip == 0 then
+                        run.base = ig.boost > 0 and 902 or 900
+                        if not actions.changeMotion(layer, run.base, { 0, 10, 1, 0 }) then
+                            run.base = nil
+                            note("Boost base refused")
+                        end
+                    end
+                end
+                note("Boost sub observed " .. run.clip .. " base=" .. tostring(run.base))
+            end
+            if run.clip == 900 and not run.spent then
+                if full and full:get_Frame() >= 25 then
+                    spend("F25")
+                elseif interrupted or s:isMotionEnd_HunterSub(0) then
+                    spend("exit")
+                end
+            end
+            if interrupted or s:isMotionEnd_HunterSub(0) then
+                local back = not interrupted and run.base and ig.actionIndex == 14 and ig.clip == run.base
+                ig.toggleReset()
+                if back then
+                    actions.requestNative(layer, 1, 14)
+                    return true
+                end
+            end
+            return
+        end
+        if ig.expect and ig.expect.toggle then
+            local r = ig.expect.toggle
+            if
+                ig.category ~= 1
+                or ig.actionIndex ~= ig.expect[2]
+                or ig.bank ~= 20
+                or (ig.actionIndex == 14 and ig.clip ~= 0)
+                or (ig.actionIndex == 15 and ig.clip == r.srcMid)
+                or (ig.actionIndex == 152 and ig.clip ~= 430 and ig.clip ~= 444 and ig.clip ~= 445)
+            then
+                ig.age = ig.age + 1
+                if not actions.waitingForIntro() then
+                    ig.reset()
+                    note("Boost host interrupted")
+                end
+                return true
+            end
+            ig.expect = nil
+            if not free(s, r) then
+                note("Boost sub occupied")
+                return true
+            end
+            start(s, r)
+            return true
+        end
+        local r = pending
+        pending = nil
+        if not window() or ig.actionIndex ~= r.src or ig.mode or ig.expect or ig.pressed or ig.queued or not free(s, r) then
+            return
+        end
+        if r.src == 157 and s:isMotionEnd(0) then return end
+        if r.clip == 900 then
+            if ig.gauge < cost or ig.cool >= 0 then return end
+            for _, flag in ipairs({ 86, 87, 100, 95, 168 }) do
+                if ig.hunter:checkHunterContinueFlag(flag) then return end
+            end
+        elseif ig.gauge >= cost or keep >= 1 then
+            return
+        end
+        if r.src == 157 then
+            local blockBase = ig.hunter:checkHunterContinueFlag(187)
+            if ig.hunter:checkHunterContinueFlag(188) then
+                if blockBase then return end
+                actions.requestNative(layer, 1, 152)
+                return true
+            end
+            r.slingHost = blockBase and 157 or 152
+        end
+        r.srcMid = ig.clip
+        r.upper, r.full = detail(0, r.clip + 1), detail(1, r.clip)
+        if r.slingHost == 157 then
+            start(s, r)
+            return true
+        end
+        local move = r.clip == 904 and ig.hunter:get_HunterContext():get_CommandResult():checkNormalCommand(1)
+        actions.requestNative(layer, 1, r.slingHost or (move and 15 or 14))
+        if ig.expect then
+            ig.expect.toggle = r
+            ig.expect.returning = false
+        end
+        return true
+    end
+    function ig.toggleTick(layer, dt)
+        if held and keep < 1 then keep = string.unpack("f", string.pack("f", keep + dt)) end
+        if not run and not pending and not (ig.expect and ig.expect.toggle) then return end
+        local ok, consumed = pcall(update, layer)
+        if ok then return consumed end
+        disabled = true
+        if ig.expect and ig.expect.toggle then ig.expect = nil end
+        ig.toggleReset()
+        note("Boost sub unavailable " .. tostring(consumed))
+    end
+end
+
+-- The original action component is attached only to 2/11, 2/21 and 2/22.
+-- Timing is carried by the clip. The landing spin 2/49 also has the key,
+-- but its action never evaluates the passive command.
+do
+    local targets = {
+        [260] = { host = 11, open = 1, stop = 51, phase = 37, clip = 920 },
+        [268] = { host = 21, open = 0, stop = 29, phase = 28, clip = 957 },
+        [267] = { host = 22, open = 0, stop = 29, phase = 28, clip = 956 },
+    }
+    local sticks = mask.L3 and mask.R3 and (mask.L3 | mask.R3)
+    local held = 0
+    function ig.passiveWindow()
+        local target = targets[ig.clip]
+        if
+            target
+            and ig.category == 2
+            and ig.bank == 20
+            and ig.actionIndex == target.host
+            and ig.frame >= target.open
+            and ig.frame < target.stop
+            and not ig.passive
+            and not ig.mode
+            and not ig.expect
+            and ig.boost <= 0
+            and ig.gauge >= cost
+        then
+            return target
+        end
+    end
+    function ig.passiveInput(downMask, raw, command, new, all)
+        local pair = false
+        if sticks and not command then
+            local down = raw & sticks
+            local edge = down & ~held
+            if edge ~= 0 and (raw & all) ~= all then
+                edge = edge & downMask
+                if edge ~= 0 then
+                    -- The second button can join a still-reserved first press.
+                    -- The later worker determines when both triggers have fired.
+                    local old = ig.stickInput
+                    pair = edge == sticks or old and (old.edge | edge) == sticks
+                    ig.stickInput = { edge = edge, pair = pair, left = single(0.3) }
+                end
+            end
+            held = down
+        end
+        -- 137 (the active chord) takes precedence over 139 and 136.
+        local rb = (new & mask.RB) ~= 0
+        if not (rb or pair) or (raw & all) == all or ig.mode or not ig.readSource(ig.layerRef) then return end
+        local target = ig.passiveWindow()
+        if not target then return end
+        if rb then ig.passive = { src = ig.clip, f = ig.frame, target = target } end
+        ig.locked = (ig.locked or 0) | (rb and mask.RB or sticks)
+        return true
+    end
+end
+
+local function capture(downMask, raw, command)
+    ig.toggleCapture(downMask, raw, command)
+    local pair = mask.Y | mask.B
+    local all = pair | mask.RB
+    local bits = raw & all
+    -- updateCommand may see the pad already masked by UpdateHID. Only a
+    -- fresh face or bumper edge should revisit the buffered route.
+    if command and ig.locked and (bits & ~ig.buttons) == 0 then return end
+    local visible = bits & ~(ig.locked or 0)
+    local releaseB = visible == 0 and (ig.buttons & ~(ig.locked or 0)) == mask.B
+    local new = bits & ~ig.buttons
+    -- SIDE_2 and Z are dedicated commands even when one mouse button is held.
+    if ig.pcFrame and downMask & pair == pair then new = downMask & all end
+    -- A held button can span a hit reaction, menu or device disconnect.
+    -- Only the native down edges are meaningful on the first sample back.
+    if ig.resume or ig.buttons == -1 then
+        new = bits & downMask
+        ig.resume = nil
+    end
+    -- An extract can change between on_frame and the next controller edge.
+    if new ~= 0 or releaseB then combat.readExtracts() end
+    local now = os.clock()
+    ig.aim = mask.LT and (raw & mask.LT) ~= 0
+    local wasDown = ig.dodgeDown
+    ig.dodgeDown = mask.A and (raw & mask.A) ~= 0
+    local dodgePressed = wasDown == false and ig.dodgeDown
+    local dodgeGround = false
+    if dodgePressed and ig.preDodge[ig.mode] then
+        local f = actions.liveFrame()
+        dodgeGround = f and f < actions.ends[ig.mode] and (f >= ig.preDodge[ig.mode] or (actions.isHold(ig.mode) and f < 15))
+    end
+    if (new & mask.Y) ~= 0 then ig.yAt = now end
+    if (new & mask.B) ~= 0 then ig.bAt = now end
+    local changed = bits ~= ig.buttons
+    ig.buttons = bits
+    if ig.locked then
+        ig.locked = ig.locked & raw
+        if ig.locked == 0 then ig.locked = false end
+    end
+    if ig.passiveInput(downMask, raw, command, new, all) then return end
+    -- A native dodge or walk can begin between on_frame and UpdateHID.
+    -- Resolve the first chord on the current action before masking the pad.
+    local rtChanged = mask.RT and mark.down ~= ((raw & mask.RT) ~= 0)
+    if
+        (actions.flying(ig.mode) or ig.spinFall or ig.landFrom or ig.expect and ig.expect.landFrom)
+        and (new ~= 0 or releaseB or dodgePressed)
+    then
+        if not ig.readSource(ig.layerRef) then return end
+        actions.syncLand()
+        ig.status = ig.describeAction()
+        if actions.flying(ig.mode) then actions.observeLift(ig.actor) end
+    elseif
+        (not ig.mode or ig.leadHosts[ig.mode])
+        and (new ~= 0 or releaseB or dodgePressed or rtChanged or (ig.expect and ig.expect.returning))
+    then
+        if not ig.readSource(ig.layerRef) then return end
+        if ig.expect and ig.expect.returning then actions.confirmReturn() end
+        if ig.bank ~= 20 and not actions.sheathed() then return end
+        ig.status = ig.describeAction()
+        -- MotionConnect may already be in the destination before the next render.
+        if ig.leadHosts[ig.mode] then actions.observeLink() end
+    end
+    if changed and bits ~= 0 then
+        note((ig.pcFrame and "Keyboard " or "Pad ") .. bits .. " " .. ig.inputSource .. " | " .. ig.status)
+    end
+    if dodgePressed then
+        if not ig.mode and ig.category == 2 and ig.bank == 20 then
+            dodgeGround = (ig.actionIndex == 51 and ig.clip == 352 and ig.frame >= 70 and ig.frame < 161)
+                or (ig.actionIndex == 52 and ig.clip == 358 and ig.frame >= 95 and ig.frame < 172)
+        end
+        if ig.landFrom then actions.cancelLandingB() end
+        -- DODGE and ATTACK_SP_02 (RT+A) both clear the stored charge.
+        local s = ig.spinFall or ig.run
+        if s and s.attack and s.attack.key == "charge" then s.attack = nil end
+    end
+    if actions.observeTrigger(raw, bits) then
+        -- P50 pack 130: RT held with a new Y edge during the EX8 order window.
+        -- All other RT combinations, including RT+B and RT+Y+B, stay native.
+        local other = new ~= 0 or (raw & ((mask.A or 0) | (mask.X or 0))) ~= 0
+        if ig.locked and (ig.locked & mask.RT) ~= 0 and other then ig.locked = false end
+        if ig.queued and ig.queued.key ~= "boost" and (ig.queued.key ~= "pierce" or other) then ig.queued = nil end
+        local order = actions.order()
+        if
+            order
+            and pierce.enabled
+            and not ig.locked
+            and not ig.pressed
+            and not ig.queued
+            and not ig.expect
+            and bits == mask.Y
+            and new == mask.Y
+            and (raw & ((mask.A or 0) | (mask.X or 0))) == 0
+            and ig.seen
+            and actions.isHost()
+            and ig.clip == ig.mode
+            and ig.layerRef
+            and ig.layerRef:get_MotionID() == ig.mode
+        then
+            local f = ig.layerRef:get_Frame()
+            if f >= order[1] and f < order[3] then
+                local selected, why = actions.pierceChoice()
+                if selected then
+                    ig.pressed = { key = "pierce", rule = order, src = ig.mode, c = ig.category, i = ig.actionIndex, at = f }
+                    ig.locked = mask.Y | mask.RT
+                    ig.clearNext = true
+                    note("Pierce buffered F" .. tostring(f) .. " " .. why)
+                else
+                    note("Pierce input left native " .. why)
+                end
+            end
+        end
+        return
+    end
+    -- Local upper bound on stale face-button edges. RB itself may remain held.
+    local fresh = ig.yAt and ig.bAt and now - ig.yAt <= 0.20 and now - ig.bAt <= 0.20
+    -- An earlier action may still own a held button. Keep fresh chords first,
+    -- then judge a new single against the buttons still visible to the game.
+    local key
+    if bits == all and new ~= 0 and fresh then
+        key = "boost"
+    elseif bits == pair and new ~= 0 and fresh then
+        key = "pair"
+    elseif visible == mask.Y and new == mask.Y then
+        key = "y"
+    elseif visible == mask.B and new == mask.B then
+        key = "b"
+    elseif
+        releaseB
+        and not ig.mode
+        and ig.category == 2
+        and (ig.actionIndex == 51 or ig.actionIndex == 52)
+        and not dodgeGround
+        and ig.hunter:checkWeaponContinueFlag(92)
+        and ig.weapon:get_ChargeTimer() >= 0.8
+    then
+        key = "landCharge"
+    elseif
+        releaseB
+        and ig.landFrom
+        and not dodgePressed
+        and ig.hunter:checkWeaponContinueFlag(92)
+        and ig.weapon:get_ChargeTimer() >= 1.2
+    then
+        key = "landCharge"
+    elseif
+        releaseB
+        and not dodgeGround
+        and (ig.chargeOpen[ig.mode] or actions.isHold(ig.mode))
+        and ig.hunter:checkWeaponContinueFlag(92)
+    then
+        local time = ig.weapon:get_ChargeTimer()
+        if feedback.observe then ui.feedbackLog(string.format("ground_b_up timer=%.4f", time), ig.layerRef:get_Frame()) end
+        if time >= (ig.chargeOpen[ig.mode] and 1.2 or 0.8) then key = "groundCharge" end
+    end
+    if (key or dodgePressed or releaseB) and actions.airInput(key, dodgePressed, releaseB, new, raw, bits) then return end
+    if key and ig.mode then
+        if ig.layerRef:get_MotionID() ~= ig.clip then return end
+        ig.frame = ig.layerRef:get_Frame()
+    end
+    if
+        ig.queued
+        and key
+        and (ig.queued.tap or ig.queued.markB or ig.queued.key == "pierce")
+        and not (ig.queued.released and key == ig.queued.key)
+    then
+        ig.queued = nil
+    end
+    if ig.landFrom == 924 and key == "pair" then
+        if ig.pressed and ig.pressed.key ~= "boost" then ig.pressed = nil end
+        if ig.queued and ig.queued.key ~= "boost" then ig.queued = nil end
+    end
+    local e = key and actions.route(key)
+    if ig.queued and (ig.queued.charge or ig.queued.waitB) then
+        local repeatTap = ig.queued.waitB and ig.queued.released and key == ig.queued.key
+        if ((new & mask.B) ~= 0 and not repeatTap) or dodgeGround then ig.queued = nil end
+    end
+    if ig.expect and ig.expect.opening and new ~= 0 and bits ~= all then
+        note("Opening cancelled by fresh input")
+        ig.reset()
+        return
+    end
+    if key == "boost" and not e then note("Not accepted | gauge " .. math.floor(ig.gauge) .. " | " .. ig.status) end
+    -- A successful pre-cancel keeps its opening frame. Repeated edges and
+    -- valid lower-priority branches must not also reach the retail host.
+    if ig.queued and e then
+        local q = ig.queued
+        if
+            q.c ~= ig.category
+            or q.i ~= ig.actionIndex
+            or q.src ~= (ig.mode or ig.clip)
+            or ig.frame + 3 < q.at
+            or ig.frame >= q.rule[3]
+            or not actions.route(q.key)
+        then
+            ig.queued = nil
+        else
+            local keep = key == q.key or q.key == "boost" or (q.key == "pair" and key ~= "boost")
+            if key == "y" and actions.isHold(ig.mode) and q.key == "groundCharge" then
+                keep = ig.hunter:checkWeaponContinueFlag(92)
+            end
+            if keep then
+                ig.locked = (ig.locked or 0) | bits
+                ig.clearNext = true
+                return
+            end
+        end
+    end
+    -- A valid chord can finish between the two polls, before on_frame
+    -- promotes the first button to the queue.
+    if e and (not ig.pressed or key == "boost" or key == "pair" and (ig.pressed.key == "y" or ig.pressed.key == "b")) then
+        -- ONCE waits for release while charge is enabled.
+        -- P18 is a separate AIM + ATTACK_01 trigger.
+        local waitB = ig.mode and key == "b" and e[4] ~= "upper" and ig.hunter:checkWeaponContinueFlag(92)
+        -- Let the second face button promote an uncommitted single to a chord.
+        if
+            not waitB
+            and (key == "y" or key == "b")
+            and (
+                ig.landFrom
+                or (not ig.mode and (e[4] == "second" or e[4] == "slash"))
+                or ig.mode and actions.edges[ig.mode] and actions.edges[ig.mode].pair
+            )
+        then
+            local open = math.max(e[2], ig.frame + 2)
+            if open < e[3] then e = { e[1], open, e[3], e[4] } end
+        end
+        ig.pressed = { key = key, rule = e, src = ig.mode or ig.clip, c = ig.category, i = ig.actionIndex, at = ig.frame }
+        if waitB then
+            ig.pressed.waitB = true
+            return
+        end
+        if key == "landCharge" then
+            ig.pressed.charge = true
+            return
+        end
+        if key == "groundCharge" then
+            ig.pressed.charge = true
+            note(string.format("Ground charge release EX%d F%.2f", ig.mode - 900, ig.frame))
+            return
+        end
+        if key == "boost" and actions.drawing() then ig.pressed.fromDraw = true end
+        if e[4] == "side" or e[4] == "slash" or e[4] == "markB" or e[4] == "landSpin" then
+            -- Let the native charge handler see a held B.
+            ig.pressed.markB = os.clock()
+            return
+        end
+        if e[4] == "nativeFinish" then
+            -- Observe B without suppressing charge, marking, or a later chord.
+            ig.pressed.tap = os.clock()
+            return
+        end
+        ig.locked = (ig.locked or 0) | bits
+        ig.clearNext = true
+        note("Accepted " .. key .. " | " .. ig.status)
+        if key == "boost" then note("Boost aim=" .. tostring(ig.aim) .. " F" .. tostring(ig.frame)) end
+    end
+end
+-- Read the Beta melee defaults at UpdateHID. Never write keyboard/mouse
+-- state. The attack window and button history are shared with the pad.
+do
+    local keyboard = sdk.find_type_definition("via.hid.Keyboard")
+    local keys = sdk.find_type_definition("via.hid.KeyboardDevice")
+    local mouse = sdk.find_type_definition("via.hid.Mouse")
+    local buttonsType = sdk.find_type_definition("via.hid.MouseDevice")
+    local pair = mask.Y | mask.B
+    local wheel = pair | mask.RB
+    local toggle = mask.L3 | mask.R3
+    local function readKeys()
+        local ks = sdk.get_native_singleton("via.hid.Keyboard")
+        local ms = sdk.get_native_singleton("via.hid.Mouse")
+        local k = ks and sdk.call_native_func(ks, keyboard, "get_MergedDevice")
+        local m = ms and sdk.call_native_func(ms, mouse, "get_MergedDevice")
+        local raw, down = 0, 0
+        local function key(code, bit)
+            if sdk.call_native_func(k, keys, "isDown", code) then
+                raw = raw | bit
+                if sdk.call_native_func(k, keys, "isTrigger", code) then down = down | bit end
+            end
+        end
+        if k then
+            key(82, mask.RT) -- R
+            key(32, mask.A) -- Space
+            key(69, mask.X) -- E
+            key(160, mask.RB) -- Left Shift
+        end
+        if m then
+            local held = sdk.call_native_func(m, buttonsType, "get_Button")
+            local edge = sdk.call_native_func(m, buttonsType, "get_ButtonDown")
+            local function click(bit, button)
+                if held & bit ~= 0 then raw = raw | button end
+                if edge & bit ~= 0 then down = down | button end
+            end
+            click(1, mask.Y)
+            click(2, mask.B)
+            click(32, mask.LT) -- SIDE_1, native aim
+            click(64, pair) -- SIDE_2
+        end
+        local physical = raw
+        if k then
+            key(90, wheel) -- Z, PC_BOOST_ACTION
+            key(71, toggle) -- G, BOOST_ONOFF
+        end
+        return raw, down, physical
+    end
+
+    local prev, physical, blocked = 0, 0, 0
+    local muted = false
+    function ig.resetKeys()
+        prev, physical, blocked = 0, 0, 0
+        ig.pcFrame = false
+    end
+    function ig.sampleKeys(pad, connected)
+        if pad ~= 0 then
+            ig.resetKeys()
+            ig.mouseLabels = false
+            return
+        end
+        local raw, down, buttonsNow = readKeys()
+        ig.pcFrame = raw ~= 0 or prev ~= 0 or not connected
+        if not ig.pcFrame then
+            muted = false
+            return
+        end
+        if
+            (raw | prev) ~= 0
+            and (
+                not sdk.get_managed_singleton("app.GameInputManager"):isActiveKeyboardInput()
+                or sdk.get_managed_singleton("app.GUIManager"):get_IsHighHudInput()
+                or ig.hunter:checkHunterContinueFlag(92)
+            )
+        then
+            muted = true
+        end
+        if muted then
+            muted = raw ~= 0
+            prev, physical, blocked = raw, 0, 0
+            ig.resume = true
+            ig.dodgeDown, ig.yAt, ig.bAt = nil, nil, nil
+            mark.down, mark.press, mark.tap = nil, nil, nil
+            ig.locked, ig.buttons, ig.pressed, ig.clearNext = false, 0, nil, false
+            return
+        end
+        if raw ~= 0 then ig.mouseLabels = true end
+        ig.inputSource = "KBM"
+        local up = (ig.locked or 0) & ~raw
+        capture(down, raw, false)
+        blocked = ((ig.locked or 0) & buttonsNow) | (up & physical)
+        prev, physical = raw, buttonsNow
+    end
+
+    -- Only consume the local hunter's accepted PC actions. Leave camera,
+    -- movement, aim, inventory, UI and unrelated native commands untouched.
+    function ig.filterKeys(op)
+        if blocked == 0 then return end
+        local pc = op:get_CommandController():get_VirtualInputPc()
+        if blocked & mask.Y ~= 0 then pc:clearKey(12) end
+        if blocked & mask.B ~= 0 then pc:clearKey(13) end
+        if blocked & pair == pair then pc:clearKey(14) end
+        if blocked & mask.RT ~= 0 then pc:clearKey(15) end
+        if blocked & mask.RB ~= 0 then pc:clearKey(16) end
+        if blocked & mask.A ~= 0 then pc:clearKey(24) end
+    end
+
+    -- Keep device API failures local, as with the HUD and vibration callbacks.
+    function ig.pcInput(fn, ...)
+        if ig.keyError then return end
+        local ok, err = pcall(fn, ...)
+        if not ok then
+            ig.keyError = tostring(err)
+            ig.resetKeys()
+            note("Keyboard input disabled " .. ig.keyError)
+        end
+    end
+end
+
+local released = 0
+
+local function sample(command, op)
+    if not ig.ready or not ig.enabled or reframework:is_drawing_ui() then
+        ig.resetKeys()
+        ig.resume = true
+        ig.dodgeDown, ig.yAt, ig.bAt = nil, nil, nil
+        mark.down, mark.press, mark.tap = nil, nil, nil
+        ig.locked, ig.buttons, ig.pressed, ig.clearNext = false, 0, nil, false
+        return
+    end
+    local sys = sdk.get_native_singleton("via.hid.GamePad")
+    local dev = sys and sdk.call_native_func(sys, PT, "get_MergedDevice")
+    local raw = dev and read(dev, "Button") or 0
+    if command then
+        if ig.pcFrame then
+            ig.pcInput(ig.filterKeys, op)
+            return
+        end
+    else
+        ig.pcInput(ig.sampleKeys, raw, dev ~= nil)
+        if ig.pcFrame then return end
+    end
+    if not dev then
+        ig.dodgeDown, ig.yAt, ig.bAt = nil, nil, nil
+        mark.down, mark.press, mark.tap = nil, nil, nil
+        if ig.buttons ~= -1 then
+            note("Missing pad")
+            ig.buttons = -1
+        end
+        return
+    end
+    local downMask = read(dev, "ButtonDown")
+    -- The release still belongs to the previous capture, including when
+    -- updateCommand reads a fresh copy of the device in this HID update.
+    released = released | ((ig.locked or 0) & ~raw)
+    capture(downMask, raw, command)
+    if not ig.locked and released == 0 then return end
+    local values = { raw, downMask, read(dev, "ButtonUp"), read(dev, "ButtonRepeat") }
+    for i, k in ipairs({ "Button", "ButtonDown", "ButtonUp", "ButtonRepeat" }) do
+        local block = (ig.locked or 0) | (k == "ButtonUp" and released or 0)
+        local v = values[i] & ~block
+        if v ~= values[i] then dev:call("set_" .. k, v) end
+    end
+end
+
+local function hook()
+    local t = assert(sdk.find_type_definition("app.cHunterOperation"))
+    local entry = assert(t:get_method("updateCommand"))
+    assert(not entry:is_static())
+    local clear = sdk.find_type_definition("app.cPlayerCommandResult"):get_method("clearResult")
+    local logged = false
+    local canClear = thread and thread.get_hook_storage and clear and not clear:is_static() and #clear:get_param_types() == 0
+    sdk.hook(entry, function(args)
+        if not ig.hunter or not ig.ready or not ig.enabled then return end
+        guarded(function()
+            local op = sdk.to_managed_object(args[2])
+            if not op or op:get_field("_Character") ~= ig.hunter then return end
+            ig.clearedWalk = nil
+            ig.inputSource = canClear and "Command" or "Command (pad only)"
+            if not logged then
+                logged = true
+                note("Local " .. ig.inputSource)
+            end
+            sample(true, op)
+            if canClear then
+                local air = ig.spinFall or (ig.run and ig.run.lift and ig.run)
+                if (air or (ig.expect and ig.expect.spinKey) or ig.aimCount >= 3) and not reframework:is_drawing_ui() then
+                    thread.get_hook_storage().airResult = op:get_field("_CommandResult")
+                end
+                if ig.mode == 923 and (ig.hostIndex == 21 or ig.hostIndex == 22) and not reframework:is_drawing_ui() then
+                    thread.get_hook_storage().riseResult = op:get_field("_CommandResult")
+                end
+                if mark.tap then thread.get_hook_storage().rtResult = op:get_field("_CommandResult") end
+                local edge = ig.pressed or ig.queued
+                if
+                    ig.mode == 931
+                    and ig.hostIndex == 31
+                    and edge
+                    and edge.rule[4] == "markB"
+                    and not reframework:is_drawing_ui()
+                then
+                    thread.get_hook_storage().markResult = op:get_field("_CommandResult")
+                end
+                if ig.clearNext then thread.get_hook_storage().ig02 = op:get_field("_CommandResult") end
+            end
+            ig.clearNext = false
+        end)
+    end, function(ret)
+        if ig.enabled and canClear and ig.hunter then
+            guarded(function()
+                local st = thread.get_hook_storage()
+                local result = st.ig02
+                st.ig02 = nil
+                local air = st.airResult
+                st.airResult = nil
+                if air and ig.readSource(ig.layerRef) and not ig.hunter:get_Landed() and ig.bank == 20 and ig.category == 2 then
+                    local fall = ig.spinFall
+                    local s = fall or ig.run
+                    -- native() clears the run before the retail controller switches.
+                    -- The original ground action can still read WALK or Y+B here.
+                    local pending = ig.expect
+                        and ig.expect.spinKey
+                        and ig.category == ig.expect.srcCat
+                        and ig.actionIndex == ig.expect.srcIdx
+                        and ig.clip == ig.expect.srcMid
+                    if
+                        ig.actionIndex == 38
+                        and ig.aimCount >= 3
+                        and ig.hunter:get_StandState() == 1
+                        and not ig.hunter:checkHunterContinueFlag(92)
+                        and air:checkCancelCommand(63)
+                    then
+                        -- P33. Keep every other command, including the normal and keep masks.
+                        air:get_field("_CommandResultCancel"):call("off(System.Int32)", 63)
+                    elseif
+                        pending
+                        or (fall and ig.actionIndex == fall.host and ig.clip == fall.clip)
+                        or (not fall and s and s.lift and actions.isHost() and ig.clip == ig.mode and ig.frame + 3 >= ig.prior)
+                    then
+                        -- The borrowed ground action can consume WALK or ATTACK_00_01
+                        -- even in flight. Leave normal movement, aim and air commands intact.
+                        local walk, pair = air:checkCancelCommand(0), air:checkCancelCommand(26)
+                        if walk then air:get_field("_CommandResultCancel"):call("off(System.Int32)", 0) end
+                        if pair then air:get_field("_CommandResultCancel"):call("off(System.Int32)", 26) end
+                        if pending then
+                            note(
+                                ("Spin guard %d F%.2f %s walk=%s pair=%s"):format(
+                                    ig.clip,
+                                    ig.frame,
+                                    ig.expect.spinKey,
+                                    tostring(walk),
+                                    tostring(pair)
+                                )
+                            )
+                        else
+                            s.readAir = true
+                            if actions.airCommands(s, air) then result = air end
+                        end
+                    end
+                end
+                -- Both GROUND checks latch Normal 29 before execution. The same
+                -- release must not restart retail 254 after our second mark starts.
+                local rt = st.rtResult
+                st.rtResult = nil
+                local tap = mark.tap
+                if
+                    rt
+                    and tap
+                    and rt:checkNormalCommand(29)
+                    and ig.readSource(ig.layerRef)
+                    and ig.category == 2
+                    and ig.bank == 20
+                    and ig.actionIndex == tap.c
+                    and ig.clip == tap.src
+                    and ig.frame >= tap.f
+                    and actions.windowOpen(tap.w, ig.frame)
+                then
+                    rt:get_field("_CommandResultNormal"):call("off(System.Int32)", 29)
+                    note("Mark reserved RT | " .. ig.describeAction())
+                end
+                -- The borrowed first mark caches normal B even during pre-input.
+                -- EX31 already owns this tap. Keep held B visible for charge.
+                local markResult = st.markResult
+                st.markResult = nil
+                if
+                    markResult
+                    and markResult:checkNormalCommand(24)
+                    and ig.readSource(ig.layerRef)
+                    and ig.bank == 20
+                    and ig.clip == 931
+                    and actions.isHost()
+                then
+                    markResult:get_field("_CommandResultNormal"):call("off(System.Int32)", 24)
+                    note("Second mark reserved B run=" .. meter.id)
+                end
+                -- A staggered Y+B can leave ATTACK_00 on the retail hold.
+                -- That move has a Y branch to 2/18. EX23 has no such branch.
+                local rise = st.riseResult
+                st.riseResult = nil
+                if
+                    rise
+                    and rise:checkCancelCommand(22)
+                    and ig.readSource(ig.layerRef)
+                    and ig.bank == 20
+                    and ig.clip == 923
+                    and actions.isHost()
+                then
+                    rise:get_field("_CommandResultCancel"):call("off(System.Int32)", 22)
+                    note("Rise removed ATTACK_00 run=" .. meter.id)
+                end
+                if result then
+                    local edge = ig.pressed or ig.queued
+                    if edge and edge.key == "y" then ig.clearedWalk = result:checkNormalCommand(0) end
+                    -- Focus belongs to the player, even on a captured attack.
+                    local aim, off = result:checkNormalCommand(61), result:checkNormalCommand(66)
+                    local aimCancel, offCancel = result:checkCancelCommand(61), result:checkCancelCommand(66)
+                    result:call("clearResult")
+                    if aim then result:enableNormalCommand(61) end
+                    if off then result:enableNormalCommand(66) end
+                    if aimCancel then result:enableCancelCommand(61) end
+                    if offCancel then result:enableCancelCommand(66) end
+                end
+            end)
+        end
+        return ret
+    end)
+    ig.aimEnabled = canClear
+end
+
+local function hasBank(m)
+    local td = sdk.find_type_definition("via.motion.Motion")
+    for _, fn in ipairs(td:get_methods()) do
+        if fn:get_name() == "hasMotion" and not fn:is_static() then
+            local p = fn:get_param_types()
+            if #p == 2 and p[1]:get_full_name() == "System.UInt32" and p[2]:get_full_name() == "System.UInt32" then
+                if fn:call(m, 20, 252) == true then
+                    for _, id in ipairs({
+                        183,
+                        190,
+                        900,
+                        901,
+                        902,
+                        903,
+                        904,
+                        905,
+                        908,
+                        910,
+                        915,
+                        916,
+                        920,
+                        923,
+                        924,
+                        930,
+                        931,
+                        932,
+                        933,
+                        934,
+                        940,
+                        941,
+                        943,
+                        944,
+                        946,
+                        947,
+                        949,
+                        950,
+                        951,
+                        952,
+                        953,
+                        954,
+                        956,
+                        957,
+                        960,
+                        961,
+                        962,
+                        963,
+                        964,
+                        965,
+                        966,
+                        967,
+                        970,
+                        971,
+                        972,
+                    }) do
+                        if fn:call(m, 20, id) ~= true then
+                            note("Missing clip 20/" .. id)
+                            return false
+                        end
+                    end
+                    return true
+                end
+            end
+        end
+    end
+end
+
+-- Frame update
+
+-- Check the area, not whether the current animation can be cancelled.
+-- This also admits a sheathed field start before combat has begun.
+function ig.playArea(hunter)
+    if not hunter or not hunter:get_IsSetUp() then return end
+    local sk = hunter:get_ASkillController()
+    if not sk then return end
+    if sk:get_IsInTrainingArea() then return "training" end
+    if not hunter:get_IsInLifeArea() and not hunter:get_IsInAllTent() and not hunter:isDisabledWpAction() then
+        return "field"
+    end
+end
+
+local function readHunter()
+    local manager = sdk.get_managed_singleton("app.PlayerManager")
+    local player = manager and manager:getMasterPlayer()
+    local hunter = player and player:get_Character()
+    local area = ig.playArea(hunter)
+    local weapon = area and hunter:get_Weapon()
+    if not weapon or weapon._WpType ~= 10 then
+        if ig.hunter then leave() end
+        ig.status = area and "Insect Glaive required" or "Waiting for training or field"
+        return
+    end
+    if ig.hunter ~= hunter or ig.area ~= area then
+        leave()
+        ig.hunter, ig.area = hunter, area
+        if area == "training" then ig.gauge = 600 end
+    end
+    local actor = player:get_Object()
+    ig.actor = actor
+    local motion = actor and actor:getComponent(MT)
+    local layer = motion and motion:getLayer(0)
+    if not layer or not ig.readSource(layer) then
+        leave()
+        return
+    end
+    if ig.aimEnabled then actions.countAim() end
+    return motion, layer
+end
+
+local function motionReady(motion)
+    if ig.bank ~= 20 and not actions.sheathed() then
+        ig.toggleReset(true)
+        pierce.entered, pierce.clip = nil, nil
+        ig.prevIdx, ig.prevClip, ig.spinIntro = nil, nil, false
+        if ig.mode or ig.expect or ig.pressed or ig.queued or ig.spinFall or ig.landFrom or ig.landResult then
+            ig.reset()
+            note("Other state " .. ig.category .. "/" .. ig.actionIndex .. " bank " .. ig.bank)
+        end
+        ig.status = "Waiting for IG idle | bank " .. tostring(ig.bank)
+        ig.locked = false
+        ig.clearNext = false
+        return
+    end
+    if ig.bank == 20 and ig.armed == nil then
+        local tested, ok = pcall(hasBank, motion)
+        if tested and ok == false then
+            ig.armed = false
+            note("Incomplete bank. Disable and verify PAK")
+        else
+            ig.armed = true
+            note(tested and ok and "20/908 present" or "Motion probe unavailable; verify deployment manifest")
+        end
+    end
+    if ig.armed == false then
+        ig.reset()
+        ig.locked, ig.clearNext = false, false
+        ig.status = "Missing IGGallery resource"
+        return
+    end
+    return true
+end
+
+local function tick()
+    local beforeClear = ig.clearedWalk
+    ig.clearedWalk = nil
+    ig.ready = false
+    local motion, layer = readHunter()
+    if not layer then return end
+    if not ig.enabled or reframework:is_drawing_ui() then
+        combat.endEvade(true)
+        ig.passiveArmor, ig.stickInput = nil, nil
+        ig.diveParry, ig.prevDiveParry = nil, nil
+        if ig.mode then actions.stop(layer, "Paused") end
+        if not ig.enabled then
+            leave()
+        else
+            ig.reset()
+            ig.buttons, ig.locked, ig.clearNext = 0, false, false
+        end
+        ig.status = ig.enabled and "Close REFramework to play" or "Disabled"
+        return
+    end
+    if not mask.RB or not mask.Y or not mask.B then
+        ig.status = "Missing pad masks"
+        return
+    end
+    local now = os.clock()
+    -- The hunter's transform supplies game time in 60 Hz units. A hit stop
+    -- can freeze the attack frame while the boost timer keeps running.
+    local dt = single(ig.actor:get_Transform():get_DeltaTime() * single(1 / 60))
+    local boostAtEntry = combat.updateBoost(dt, ig.area)
+    if not motionReady(motion) then return end
+    if ig.weapon ~= ig.boundWeapon then
+        ig.redWait = nil
+        ig.dust, ig.clouds, ig.ignitions = nil, nil, nil
+        ig.boundWeapon = ig.weapon
+        ig.diveParry, ig.prevDiveParry = nil, nil
+        local ok, available = pcall(actions.detect, ig.weapon)
+        ig.capable = ok and available or false
+        note("Native hold support " .. tostring(ig.capable))
+    end
+    combat.readExtracts()
+    ig.status = ig.describeAction()
+    if ig.bank == 20 then
+        local focus = actions.aiming()
+        if ig.lastFocus ~= focus then
+            ig.lastFocus = focus
+            note(("Focus %s seq=%d run=%d | %s"):format(tostring(focus), meter.seq, ig.run and ig.run.id or 0, ig.status))
+        end
+    end
+    combat.refreshKey()
+    ig.ready = true
+    ig.layerRef = layer
+    actions.update(layer, ig.actor, dt, now, beforeClear, boostAtEntry)
+end
+
+-- Build the three modules before installing any hooks.
+require("IGAscendance.actions")(ig)
+require("IGAscendance.combat")(ig)
+require("IGAscendance.ui")(ig)
+
+-- Keep registration order stable for hooks that share an engine update.
+ui.bindFeedback()
+combat.bindParry()
+actions.bindCharge()
+combat.bindExtracts()
+
+local hooked, why = pcall(hook)
+if not hooked then note("HID fallback: " .. tostring(why)) end
+
+re.on_application_entry("UpdateHID", function()
+    ig.clearNext = false
+    released = 0
+    ig.inputSource = "HID"
+    guarded(sample)
+end)
+
+combat.bindRiseRates()
+combat.bindHits()
+combat.bindOrders()
+combat.bindDust()
+ui.bindCamera()
+actions.bindLanding()
+combat.bindEvade()
+combat.bindInsectLight()
+combat.bindKinsect()
+actions.bindLaunch()
+ui.bindGuides()
+ui.bindGauge()
+
+local lastGate
+
+re.on_frame(function()
+    meter.seq = meter.seq + 1
+    guarded(tick)
+    combat.dustTick()
+    guarded(combat.flightTick)
+    guarded(combat.checkInsectLight)
+    if ig.area == "training" then ui.pollPanel() end
+    local gate = ig.ready and ("armed " .. ig.area) or ig.status
+    if gate ~= lastGate then
+        lastGate = gate
+        log.info("[IG25] Gate " .. gate .. " | " .. ig.status)
+    end
+    ui.drawDebug()
+end)
+
+re.on_draw_ui(ui.drawMenu)
+
+note(
+    ig.version
+        .. " ready | training + field | Y "
+        .. tostring(mask.Y)
+        .. " B "
+        .. tostring(mask.B)
+        .. " RB "
+        .. tostring(mask.RB)
+        .. " RT "
+        .. tostring(mask.RT)
+)
+if ig.dustError then note("Dust unavailable " .. ig.dustError) end
+if ig.reserveError then note(ig.reserveError) end
+if not mask.RT then note("RT unavailable") end
+log.info("[IG25] Feedback ready nativeTracks=true stop=" .. tostring(ui.stopHookOK))
+note(
+    "Support holdEvents="
+        .. tostring(ig.onParryHit)
+        .. "/"
+        .. tostring(ig.onParrySuccess)
+        .. " flight=rise+spin padHooks="
+        .. feedback.padHooks
+)
+if not combat.okPierce then note("Pierce order unavailable " .. tostring(combat.orderError)) end
+log.info(
+    "[IG25] Meter sources hit="
+        .. (combat.okHit and "ready" or "unavailable")
+        .. " raw-scar="
+        .. (gain.makeKey and "ready" or "unavailable")
+)

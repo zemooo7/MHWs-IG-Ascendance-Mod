@@ -4,7 +4,7 @@
 
 This mod brings the reworked Insect Glaive from *Ascendance* to *Monster Hunter Wilds* on PC.
 
-**[Download v0.4.12 pre-release (ZIP)](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/archive/refs/tags/v0.4.12.zip)** · [REFramework](https://github.com/praydog/REFramework-nightly/releases) · [Controls](#controls) · [Troubleshooting](#troubleshooting)
+**0.5.0-dev** · [REFramework](https://github.com/praydog/REFramework-nightly/releases) · [Controls](#controls) · [Troubleshooting](#troubleshooting)
 
 Steam build `26623353` · Other builds and multiplayer are untested.
 
@@ -12,10 +12,11 @@ Steam build `26623353` · Other builds and multiplayer are untested.
 
 1. Close the game. In Steam, right-click **Monster Hunter Wilds** and choose **Manage → Browse local files**.
 2. Install [REFramework](https://github.com/praydog/REFramework-nightly/releases) if needed. For non-VR play, put just `dinput8.dll` next to `MonsterHunterWilds.exe`.
-3. Unzip the mod. Open the folder inside the ZIP and copy **`pak_mods`** and **`reframework`** into the game folder. Merge existing folders. If you're updating, [back up the old files first](#updates-and-removal).
-4. Start the game, press **Insert** and check **PAK Directory Loading** in REFramework. If you just enabled it, restart the game.
+3. **Upgrading from 0.4.12?** Move `reframework/autorun/IGGround.lua` outside the game folder first. Leaving both scripts in `autorun` loads the mod twice. [Back up your files](#updates-and-removal) before upgrading.
+4. Unzip the mod and copy **`pak_mods`** and **`reframework`** into the game folder. Merge existing folders.
+5. Start the game, press **Insert** and check **PAK Directory Loading** in REFramework. If you just enabled it, restart the game.
 
-Check that the three files are in place.
+Keep `IGAscendance.lua` next to the `IGAscendance` folder. It loads all three modules automatically.
 
 ```text
 MonsterHunterWilds/
@@ -24,7 +25,11 @@ MonsterHunterWilds/
 │   └── IGBoostHUD.pak
 └── reframework/
     └── autorun/
-        └── IGGround.lua
+        ├── IGAscendance.lua
+        └── IGAscendance/
+            ├── actions.lua
+            ├── combat.lua
+            └── ui.lua
 ```
 
 ## Try it out
@@ -55,14 +60,15 @@ The mod uses the default keys even if you remap them in-game. Controller inputs 
 
 ## Updates and removal
 
-Close the game first. To update, back up the three mod files outside the game folder, then copy in the new set. To uninstall, remove only those three files. Leave shared folders and `dinput8.dll` in place.
+Close the game. Back up the two PAK files and the installed Lua files outside the game folder before replacing them. The PAK files are unchanged from 0.4.12.
 
-Keep old Lua files out of `autorun`. [REFramework loads every Lua script in that folder](https://cursey.github.io/reframework-book/#automatic-loading).
+To uninstall, remove only the six files shown above. To [roll back to 0.4.12](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/archive/refs/tags/v0.4.12.zip), remove all four new Lua files, keep the PAK files and restore `IGGround.lua`. Leave shared folders and `dinput8.dll` in place.
 
 ## Troubleshooting
 
 - **No menu?** Check the location of `dinput8.dll` and your REFramework menu key.
-- **No new moves?** Look for `IG Ascend 0.4.12` in REFramework. Check that both PAK files are listed and `Enable controller and keyboard/mouse routes` is on.
+- **Module not found?** Check the folder layout above. All three modules belong in `reframework/autorun/IGAscendance/`.
+- **No new moves?** Look for `IG Ascendance 0.5.0-dev` in REFramework. Check that both PAK files are listed and `Enable controller and keyboard/mouse routes` is on.
 - **Missing Boost Gauge?** Check `IGBoostHUD.pak` and the `Native boost gauge` option.
 - **Mouse 5 not working?** Release any controller buttons, close the menu and click the left and right buttons together.
 

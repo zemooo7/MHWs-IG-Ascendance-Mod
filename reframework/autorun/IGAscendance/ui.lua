@@ -351,6 +351,15 @@ return function(ig)
             end
         end
     end
+    -- Retail app.GUIID.ID values. Resolve the current owner on each use,
+    -- since the game replaces these screens when the HUD is rebuilt.
+    local function hudPanel(id)
+        local manager = sdk.get_managed_singleton("app.GUIManager")
+        local hud = manager and manager:get_HudDisplayManager()
+        local control = hud and hud:findDisplayControl(id)
+        return control and control:get_Owner()
+    end
+
     -- Reuse the existing action-name text. Do not alter HUD visibility, input
     -- graphics, action IDs, equipment, or the training damage history.
     function ui.bindGuides()
@@ -581,89 +590,84 @@ return function(ig)
             guideIds[launch], guideIds[air] = 18386, 18386
         end
         local language = assert(sdk.find_type_definition("app.OptionUtil"):get_method("getTextLanguage()"))
-        -- The retail signal has no Gauge_RED. Attach one independent text element
-        -- to it so its parent still owns visibility, layout and HUD scaling.
-        local template, timer, screenId, failed
-        local function detach()
-            template = nil
-            if timer then
-                timer:remove()
-                timer, screenId = nil, nil
+        -- GUI020027's red reservation, adapted from LumineBot/Ascendance
+        -- wp10_extract_hud.lua. The hunter's extract timer remains authoritative.
+        local redScreen, failed
+        local function updateTimer(screen, wait)
+            if screen:getHunterCharacter() ~= ig.hunter then return end
+            local gauge = screen:call("getParameterVariable(System.String)", "Gauge_RED")
+            assert(gauge and gauge:IsValid(), "Missing GUI020027 Gauge_RED")
+            local remaining = wait and wait.remaining or 0
+            gauge:set_ValueFloat(100 * remaining / 20) -- BatonJHoldAttackConsumeTimerRed
+            local triple = screen:get_field("_StateTrippleBonus")
+            local soon = triple:get_field("_StateSoon")
+            local current = soon:getValue()
+            local enabled = triple:get_field("_Enabled")
+            if wait and enabled then
+                if current ~= "SOON_RED" then soon:setValue("SOON_RED") end
+            elseif current == "SOON_RED" then
+                soon:setValue(enabled and triple:get_field("_RemainingTime") <= 10 and "SOON" or "DEFAULT")
+            end
+            local id = wait and screen:get_address() or nil
+            if redScreen ~= id then
+                redScreen = id
+                log.info(("[IG25] Red HUD Gauge_RED remaining=%.2f"):format(remaining))
             end
         end
-        if re.on_script_reset then re.on_script_reset(detach) end
-        local function updateTimer(ptr)
-            local wait = ig.redWait
-            if not (ig.ready and ig.enabled and wait) then
-                detach()
-                return
-            end
-            local screen = sdk.to_managed_object(ptr)
-            if screen:get_field("_WeaponHandling") ~= ig.weapon then return end
-            local id = screen:get_address()
-            if timer and screenId ~= id then
-                detach()
-                return
-            end
-            if not timer then
-                if not template then return end
-                local signal = screen:get_field("_GUI"):get_View()
-                for part in ("RootWindow/PNL_All/PNL_Scale/PNL_Pat00/PNL_Signal/PNL_Signal1"):gmatch("[^/]+") do
-                    signal = assert(signal:call("getObject(System.String)", part), part)
-                end
-                timer = assert(template:duplicate("IGAscendance_RedSeconds"))
-                template = nil
-                screenId = id
-                if timer:get_Parent() then timer:remove() end
-                timer:set_ControlPoint(5)
-                timer:set_PageAlignment(5)
-                timer:set_LetterAlignment(5)
-                timer:set_Position(Vector3f.new(0, 32, 0))
-                local size = timer:get_FontSize()
-                size.w, size.h = 20, 20
-                timer:set_FontSize(size)
-                assert(signal:addChild(timer), "Cannot attach red timer")
-                timer:set_Visible(true)
-            end
-            timer:set_Message(("%.1fs"):format(wait.remaining))
-        end
-        function ui.redPanel(ptr)
-            if failed or not (ig.redWait or timer or template) then return end
-            local ok, err = pcall(updateTimer, ptr)
+        function ui.redPanel(screen)
+            if failed or not screen or not (ig.redWait or redScreen) then return end
+            local ok, err = pcall(updateTimer, screen, ig.redWait)
             if not ok then
                 failed = true
                 log.info("[IG25] Red HUD disabled " .. tostring(err))
-                detach()
             end
         end
-        local last, original, shown
-        local function update(panel)
-            local parts = panel:get_field("_PlayerActionViewParts")
-            if not parts then return end
-            local label = parts:get_field("_Name")
-            if not label then return end
-            if ig.redWait and not timer and not failed then template = label end
+        re.on_script_reset(function()
+            if redScreen then
+                local screen = hudPanel(71)
+                if screen and screen:get_address() == redScreen then updateTimer(screen, nil) end
+            end
+        end)
+        local last, original, shown, guideState, previousState
+        local function update()
+            local panel = hudPanel(59) -- UI020014, action guide
+            local parts = panel and panel:get_field("_PlayerActionViewParts")
+            local label = parts and parts:get_field("_Name")
+            local visible = label and panel:get_IsVisible() and panel:isHudVisible()
+            local listed = visible and parts:get_IsVisibleActionName()
+            local state = listed and "listed" or visible and "unlisted" or label and "hidden" or panel and "no label" or "missing"
+            if guideState ~= state then
+                guideState = state
+                log.info("[IG25] Action HUD " .. state)
+            end
+            if not label then
+                last, original, shown, previousState = nil, nil, nil, nil
+                return
+            end
             local id = label:get_address()
             local current = label:get_Message()
             if last ~= id or current ~= shown then
                 -- The game has redrawn this field. Never restore over its new text.
-                last, original, shown = nil, nil, nil
+                last, original, shown, previousState = nil, nil, nil, nil
             end
             local action
-            if
-                ig.ready
-                and ig.enabled
-                and ig.seen
-                and ig.bank == 20
-                and ig.mode == ig.clip
-                and parts:get_IsVisibleActionName()
-            then
+            if visible and ig.ready and ig.enabled and ig.seen and ig.bank == 20 and ig.mode == ig.clip then
                 action = guideIds[ig.mode]
                 if ig.mode == 923 or ig.mode == 924 or ig.mode == 970 then action = ig.boost > 0 and 14422 or 15894 end
             end
             if action then
                 local lang = language:call(nil)
                 if lang < 0 or lang >= 15 then return end
+                -- Custom clips don't have retail action IDs. Use the game's
+                -- unlisted-name animation while the guide itself is visible.
+                if not listed then
+                    local skill = parts:get_field("_SkillName")
+                    local currentState = skill:get_PlayState()
+                    if currentState ~= "FOCUS_UNLISTED" then
+                        previousState = currentState
+                        skill:set_PlayState("FOCUS_UNLISTED")
+                    end
+                end
                 local name = text[action][lang + 1]
                 local b = not ig.queued and ig.triple and actions.route("b")
                 local pair = not ig.queued and actions.route("pair")
@@ -693,43 +697,38 @@ return function(ig)
                 end
             elseif last then
                 label:set_Message(original)
-                last, original, shown = nil, nil, nil
+                if previousState and not listed then
+                    local skill = parts:get_field("_SkillName")
+                    if skill:get_PlayState() == "FOCUS_UNLISTED" then skill:set_PlayState(previousState) end
+                end
+                last, original, shown, previousState = nil, nil, nil, nil
             end
         end
         -- Keep a UI binding failure isolated from the weapon controller.
         local running = true
-        local method = assert(sdk.find_type_definition("app.GUI020014"):get_method("guiHudUpdate"))
-        sdk.hook(method, function(args)
-            local needsLabel = ig.redWait and not timer and not failed
-            if running and (last or (ig.ready and ig.enabled and (ig.mode or needsLabel))) then
-                thread.get_hook_storage().igGuide = args[2]
-            end
-        end, function(ret)
-            local storage = thread.get_hook_storage()
-            local ptr = storage.igGuide
-            storage.igGuide = nil
-            if ptr then
-                local ok, err = pcall(update, sdk.to_managed_object(ptr))
+        function ui.updateGuide()
+            if running and (last or (ig.ready and ig.enabled and ig.mode)) then
+                local ok, err = pcall(update)
                 if not ok then
                     running = false
                     log.info("[IG25] Native action-name binding disabled: " .. tostring(err))
                 end
             end
-            return ret
-        end)
+        end
     end
     -- GUI025000 has no retail controller. Drive its native view from the same
     -- gauge and timer as the weapon. GUI020027 is the retail kinsect HUD.
     ig.boostHud = true
 
     local function bindBoostPanel()
-        local visible, object, gui, params, phase, prior, extensions, hit, scar, drawValues
+        local object, gui, params, phase, prior, extensions, hit, scar, drawValues
+        local holder, elapsed, retry
         local go = assert(sdk.find_type_definition("via.GameObject"))
         local create = assert(go:get_method("create(System.String)"))
         local destroy = assert(go:get_method("destroy(via.GameObject)"))
         local function clear()
             if object and object:get_Valid() then destroy:call(nil, object) end
-            object, gui, params, phase, drawValues = nil, nil, nil, nil, nil
+            object, gui, holder, params, phase, drawValues = nil, nil, nil, nil, nil, nil
         end
         -- GUI025000's delayed values and controller guides belong to this panel.
         -- Combat always consumes the underlying gauge and remaining time.
@@ -822,11 +821,24 @@ return function(ig)
                 native:init(delay, value)
                 return native
             end
-            local energy = slider(ig.gauge)
+            local energy = slider(0)
             local function percent() return 100 * math.max(0, ig.boost) / gain.limit end
             local time = slider(percent())
             local view = assert(gui:get_View())
             local root = "RootWindow/PNL_All/PNL_Scale/PNL_Pat00/"
+            -- In GUI025000 the frame and base tracks take capacity, not stock.
+            -- At frame 600 they retain three outlines even when the gauge is empty.
+            local main = root .. "PNL_GaugeAll/PNL_GaugeMain/"
+            local base = child(view, main .. "PNL_Gbase")
+            local frame = child(view, main .. "PNL_Eframe")
+            local fill = child(view, main .. "PNL_GaugeParts00")
+            local full = child(view, main .. "PNL_GaugeParts01")
+            local capacity = 600
+            params.Gauge_Max:set_ValueFloat(capacity)
+            params.Gauge_Threshold:set_ValueFloat(cost)
+            base:set_PlayFrame(capacity)
+            frame:set_PlayFrame(capacity)
+            local stock
             local consume = child(view, params.Path_State_Consume:get_ValueString())
             local recovery = child(view, root .. "PNL_GaugeAll/PNL_GaugeMain/PNL_GaugeParts00/PNL_GaugeMain00/PNL_BoostHeal")
             local extension = child(view, root .. "PNL_Symbol/PNL_TimerHeal")
@@ -847,7 +859,15 @@ return function(ig)
                 energy:update(dt)
                 time:update(dt)
                 local timer = time:get_Value()
-                params.Gauge_Current:set_ValueFloat(energy:get_Value())
+                local current = energy:get_Value()
+                params.Gauge_Current:set_ValueFloat(current)
+                fill:set_PlayFrame(current)
+                full:set_PlayFrame(current)
+                local count = math.floor(current / cost)
+                if stock ~= count then
+                    stock = count
+                    log.info(("[IG25] Boost HUD slots=%d/%d value=%.2f"):format(stock, capacity // cost, current))
+                end
                 params.Gauge_Timer:set_ValueFloat(timer)
                 local nextPhase = combat.boosting() and "BOOST" or ig.gauge >= cost and "ACTIVE" or "CHARGE"
                 if phase then
@@ -875,11 +895,9 @@ return function(ig)
             end
         end
 
-        local function update()
-            local show = visible and ig.boostHud and ig.enabled and ig.ready
-            visible = false
+        local function update(screen)
             if object and not object:get_Valid() then clear() end
-            if not show then
+            if not screen or not ig.boostHud then
                 if object then
                     if not ig.hunter or not ig.enabled or not ig.boostHud then
                         clear()
@@ -894,16 +912,33 @@ return function(ig)
                     sdk.create_resource("via.gui.GUIResource", "GUI/ui020000/ui025000/ui025000.gui"),
                     "IGBoostHUD.pak missing GUI025000"
                 )
-                local holder = assert(resource:create_holder("via.gui.GUIResourceHolder"))
+                holder = assert(resource:create_holder("via.gui.GUIResourceHolder"))
                 object = assert(create:call(nil, "IGAscendance_BoostHUD"))
-                object:set_DrawSelf(false)
+                object:set_UpdateSelf(true)
                 gui = assert(object:call("createComponent(System.Type)", sdk.typeof("via.gui.GUI")))
+                gui:set_Enabled(true)
                 gui:set_RenderOutputID(1)
                 gui:set_RenderTargetClear(true)
                 gui:set_Asset(holder)
-                log.info("[IG25] Boost HUD loading GUI025000")
+                elapsed, retry = 0, 0
+                log.info("[IG25] Boost HUD loading GUI025000 asset=" .. tostring(gui:get_AssetPath()))
             end
-            if not gui:get_Ready() then return end
+            -- The source prefab enables drawing while the view is loading.
+            -- Reopen it here too if the kinsect panel was hidden during load.
+            object:set_DrawSelf(true)
+            if not gui:get_Ready() then
+                -- On a cold load set_Asset can return before the view exists.
+                -- Rebind the same holder as in LumineBot/Ascendance hud.lua.
+                local dt = ig.actor:get_Transform():get_DeltaTime() / 60
+                elapsed, retry = elapsed + dt, retry + dt
+                assert(elapsed <= 20, "GUI025000 did not become ready")
+                if retry >= 0.25 then
+                    if elapsed == retry then log.info("[IG25] Boost HUD waiting for GUI025000") end
+                    retry = 0
+                    gui:set_Asset(holder)
+                end
+                return
+            end
             if not params then
                 params = {}
                 for _, name in ipairs({
@@ -924,8 +959,7 @@ return function(ig)
                 }) do
                     params[name] = assert(gui:call("findParameterVariable(System.String)", name), name)
                 end
-                params.Gauge_Max:set_ValueFloat(600)
-                params.Gauge_Threshold:set_ValueFloat(cost)
+                params.Gauge_Current:set_ValueFloat(0)
                 -- IG has one main timer. Do not show the authoring preview's two
                 -- secondary timers or its unbound action-guide button placeholders.
                 params.Num_AddTimer:set_ValueUnsignedInt(0)
@@ -936,31 +970,50 @@ return function(ig)
                 log.info("[IG25] Boost HUD bound GUI025000")
             end
             drawValues()
-            object:set_DrawSelf(true)
         end
         re.on_script_reset(clear)
-        local fn = assert(sdk.find_type_definition("app.GUI020027"):get_method("weaponGUIHudVisibleUpdate"))
-        sdk.hook(fn, function(args)
-            visible = true
-            ui.redPanel(args[2])
-        end, function(ret) return ret end)
-        re.on_pre_application_entry("UpdateBehavior", function()
-            if ig.boostHudError then return end
-            local ok, why = pcall(update)
+        return function(screen)
+            local ok, why = pcall(update, screen)
             if not ok then
                 ig.boostHudError = tostring(why)
                 log.info("[IG25] Boost HUD disabled " .. ig.boostHudError)
                 clear()
             end
-        end)
+        end
     end
 
     function ui.bindGauge()
-        local ok, why = pcall(bindBoostPanel)
+        local ok, drawGauge = pcall(bindBoostPanel)
         if not ok then
-            ig.boostHudError = tostring(why)
+            ig.boostHudError = tostring(drawGauge)
             log.info("[IG25] Boost HUD disabled " .. ig.boostHudError)
         end
+        local state
+        local function kinsectPanel()
+            if not ig.ready or not ig.enabled or state == "error" then return end
+            local screen = hudPanel(71) -- UI020027, kinsect
+            local open = screen and screen:get_IsVisible()
+            local visible = open and screen:isHudVisible()
+            local nextState = visible and "visible" or open and "hidden" or screen and "closed" or "missing"
+            if state ~= nextState then
+                state = nextState
+                log.info("[IG25] Kinsect HUD " .. state)
+            end
+            if visible then return screen end
+        end
+        -- A registered virtual method hook doesn't guarantee a visible-update
+        -- callback. Read the live HUD after the game updates its controls.
+        re.on_application_entry("UpdateBehavior", function()
+            ui.updateGuide()
+            local read, screen = pcall(kinsectPanel)
+            if not read then
+                log.info("[IG25] Kinsect HUD unavailable " .. tostring(screen))
+                state, screen = "error", nil
+            end
+            ui.redPanel(screen)
+            if not ig.boostHudError then drawGauge(screen) end
+        end)
+        log.info("[IG25] HUD manager binding ready")
     end
 
     -- Optional diagnostics and REFramework settings

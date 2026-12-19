@@ -4,7 +4,7 @@
 
 将《凌越》中改进后的操虫棍移植到 PC 版《怪物猎人：荒野》。
 
-**[下载 v0.5.1 测试版 ZIP](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/archive/refs/tags/v0.5.1.zip)** · [REFramework](https://github.com/praydog/REFramework-nightly/releases) · [操作速查](#操作速查) · [常见问题](#常见问题)
+**[下载 v0.5.2 测试版 ZIP](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/archive/refs/tags/v0.5.2.zip)** · [REFramework](https://github.com/praydog/REFramework-nightly/releases) · [操作速查](#操作速查) · [常见问题](#常见问题)
 
 适配 Steam 构建号 `26623353`，其他版本和多人联机暂未测试。
 
@@ -36,6 +36,8 @@ MonsterHunterWilds/
 
 装备操虫棍进入训练场，在纳刀状态下按 **Z** 或 **RB + Y + B**。发动**增幅抵消大车轮**后，增幅槽会消耗一格并开始计时。
 
+松开发动按键，在旋转时按**鼠标左键**或 **Y** 接**猎虫连斩**。三色精华强化和增幅同时生效时，再按**鼠标右键**或 **B** 可使出增幅版飞圆斩。
+
 进入三色精华强化状态后，试试在**飞圆斩**后按鼠标右键或 **B** 接**飞圆反旋斩**，再接**空中回避**。
 
 ## 操作速查
@@ -60,7 +62,7 @@ MonsterHunterWilds/
 
 ## 更新与卸载
 
-先退出游戏。更新前，把两个 PAK 和已安装的 Lua 文件备份到游戏目录外。要[回退到 0.5.0](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/archive/refs/tags/v0.5.0.zip)，请恢复该版本的 `IGBoostHUD.pak` 和四个 Lua 文件。
+先退出游戏。更新前，把两个 PAK 和已安装的 Lua 文件备份到游戏目录外。从 0.5.1 升级只需覆盖四个 Lua 文件，两个 PAK 没有变化。要[回退到 0.5.0](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/archive/refs/tags/v0.5.0.zip)，请恢复该版本的 `IGBoostHUD.pak` 和四个 Lua 文件。
 
 卸载时只移除上图中的六个文件。要[回退到 0.4.12](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/archive/refs/tags/v0.4.12.zip)，移除新版的四个 Lua 文件，再恢复该版本的 `IGGround.lua` 和两个 PAK。共用文件夹和 `dinput8.dll` 请保留。
 
@@ -68,7 +70,7 @@ MonsterHunterWilds/
 
 - **打不开菜单？** 检查 `dinput8.dll` 的位置和 REFramework 菜单快捷键。
 - **提示找不到模块？** 对照上面的目录，确认三个模块都在 `reframework/autorun/IGAscendance/` 里。
-- **新动作没生效？** 在 REFramework 中找到 `IG Ascendance 0.5.1`，确认两个 PAK 都已加载，并勾选 `Enable controller and keyboard/mouse routes`。
+- **新动作没生效？** 在 REFramework 中找到 `IG Ascendance 0.5.2`，确认两个 PAK 都已加载，并勾选 `Enable controller and keyboard/mouse routes`。
 - **看不到增幅槽？** 检查 `IGBoostHUD.pak` 和 `Native boost gauge` 选项。
 - **鼠标侧键 2 没反应？** 松开手柄按键，关闭菜单，试试同时按鼠标左右键。
 

@@ -669,9 +669,14 @@ return function(ig)
                     end
                 end
                 local name = text[action][lang + 1]
+                local y = not ig.queued and ig.mode == 908 and actions.route("y")
                 local b = not ig.queued and ig.triple and actions.route("b")
                 local pair = not ig.queued and actions.route("pair")
-                if b and (b[4] == "finish" or b[4] == "markB") then
+                if y and (not pair or ig.frame < pair[2]) then
+                    name = name
+                        .. (ig.mouseLabels and (lang == 11 and " → 左键 " or " → LMB ") or " → Y ")
+                        .. text[guideIds[y[4]]][lang + 1]
+                elseif b and (b[4] == "finish" or b[4] == "markB") then
                     name = name
                         .. (ig.mouseLabels and (lang == 11 and " → 右键 " or " → RMB ") or " → B ")
                         .. text[18386][lang + 1]

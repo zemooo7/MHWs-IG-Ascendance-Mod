@@ -1540,16 +1540,16 @@ return function(ig)
         then
             ig.prevIdx = nil
         end
-        if
-            ig.mode
-            or ig.expect
-            or ig.pressed
-            or ig.queued
-            or not ig.triple
-            or ig.bank ~= 20
-            or ig.category ~= 2
-            or ig.actionIndex ~= 11
-        then
+        if ig.expect or not ig.triple or ig.bank ~= 20 or ig.category ~= 2 or ig.actionIndex ~= 11 then
+            ig.spinIntro = nil
+            return false
+        end
+        -- On B release retail can enter 2/11 before the queued EX8/EX10
+        -- follow-up runs. Use the confirmed spin once, within its source window.
+        local b = actions.edges[ig.mode] and actions.edges[ig.mode].b
+        if b and b[4] == "spin" and oldClip == ig.mode and ig.clip == 260 and ig.run.last >= b[2] and ig.run.last < b[3] then
+            src = 260
+        elseif ig.mode or ig.pressed or ig.queued then
             ig.spinIntro = nil
             return false
         end
@@ -1696,7 +1696,11 @@ return function(ig)
     ig.airRoutes = assert(sdk.find_type_definition("app.motion_track.Wp10Cancel"):get_field("ActionToCancelIndexTable_Wp10"))
 
     local function permits(kind, s)
-        if kind == "evade" then return ig.hunter:checkCancelMotion(ig.airRoutes:get_data(nil):get_element(30), false) end
+        -- On 467/468 AIR_ATTACK and AIR_DODGE have identical keys. Retail
+        -- reports the dodge slot closed even after the shared window opens.
+        if kind == "evade" and ig.clip ~= 467 and ig.clip ~= 468 then
+            return ig.hunter:checkCancelMotion(ig.airRoutes:get_data(nil):get_element(30), false)
+        end
         if kind == "charge" and not (s and s.aim) then
             return ig.hunter:checkCancelMotion(ig.chargeCancel:get_data(nil), false)
         end
@@ -1756,6 +1760,12 @@ return function(ig)
         return s
     end
 
+    -- Both focus strike clips share the attack and evade pre-input window.
+    -- F65 can arrive before the live cancel bit, even on the first press.
+    local function canBufferAim(s)
+        return s.aim and not s.loop and ig.hunter:checkPreCancelMotion(airAttack:get_data(nil))
+    end
+
     -- P23, P28, P30, P24. In 467, FINAL_ATTACK and CHARGE have exactly
     -- AIR_ATTACK's window. Neither exists in 468. In 190, All opens every slot.
     local function aimInput(s, key, dodge, releaseB, new, raw, bits)
@@ -1771,7 +1781,7 @@ return function(ig)
             and (bits & mask.RB) == 0
             and (raw & (mask.X or 0)) == 0
             and enoughStamina()
-            and (ig.frame < open or permits("evade", s))
+            and (ig.frame < open or permits("evade", s) or canBufferAim(s))
         then
             s.evade = open
             ig.locked = (ig.locked or 0) | mask.A
@@ -1789,7 +1799,7 @@ return function(ig)
         elseif key ~= "y" and key ~= "b" then
             return
         end
-        if ig.frame >= open and not permits(key, s) then return end
+        if ig.frame >= open and not permits(key, s) and not canBufferAim(s) then return end
         local wait = key == "b" and ig.hunter:checkWeaponContinueFlag(92)
         if not a or (a.key ~= "pair" and (key == "pair" or key == "charge" or (key == "y" and a.key == "b"))) then
             local delay = (key == "y" or key == "b") and not wait and 2 or 0
@@ -1960,8 +1970,9 @@ return function(ig)
         end
         local dive = s.aim and a and (a.key == "pair" or a.key == "charge") and permits(a.key, s)
         if s.evade and ig.frame >= s.evade and not dive then
-            s.evade = nil
-            if permits("evade", s) and enoughStamina() then
+            local allowed = permits("evade", s)
+            if allowed or not canBufferAim(s) then s.evade = nil end
+            if allowed and enoughStamina() then
                 requestAir(layer, 38, "evade")
                 return true
             end
@@ -1985,15 +1996,13 @@ return function(ig)
         local elapsed = ig.frame - a.at
         if elapsed < 0 then elapsed = elapsed + (ig.clip == 190 and 52 or 30) end
         if ig.frame < a.open or elapsed < a.delay then return end
-        s.attack = nil
         local k = a.key
-        if
-            not permits(k, s)
-            or (k == "pair" and not ig.red)
-            or (k == "charge" and not ig.hunter:checkWeaponContinueFlag(92))
-        then
+        if not permits(k, s) then
+            if not canBufferAim(s) then s.attack = nil end
             return
         end
+        s.attack = nil
+        if (k == "pair" and not ig.red) or (k == "charge" and not ig.hunter:checkWeaponContinueFlag(92)) then return end
         if k == "y" then
             requestAir(layer, ig.triple and 48 or 47, k)
         elseif k == "b" then

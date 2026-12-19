@@ -4,7 +4,7 @@
 
 This mod brings the reworked Insect Glaive from *Ascendance* to *Monster Hunter Wilds* on PC.
 
-**[Download v0.5.1 pre-release (ZIP)](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/archive/refs/tags/v0.5.1.zip)** · [REFramework](https://github.com/praydog/REFramework-nightly/releases) · [Controls](#controls) · [Troubleshooting](#troubleshooting)
+**[Download v0.5.2 pre-release (ZIP)](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/archive/refs/tags/v0.5.2.zip)** · [REFramework](https://github.com/praydog/REFramework-nightly/releases) · [Controls](#controls) · [Troubleshooting](#troubleshooting)
 
 Steam build `26623353` · Other builds and multiplayer are untested.
 
@@ -36,7 +36,9 @@ MonsterHunterWilds/
 
 Equip the Insect Glaive and head to the Training Area. With your weapon sheathed, press **Z** or **RB + Y + B**. **Boosted Offset Spiral** consumes one stock of the Boost Gauge and starts the timer.
 
-With all three extracts, **right-click** or press **B** after **Tornado Slash** to perform **Inverted Tornado Slash**. Once airborne, try a **Midair Evade**.
+Release the buttons during the spin, then **left-click** or tap **Y** for **Kinsect Slash Combo**. With Boost and all three extracts active, **right-click** or tap **B** to follow up with a boosted **Tornado Slash**.
+
+With all three extracts, you can also **right-click** or press **B** after **Tornado Slash** for **Inverted Tornado Slash**. Once airborne, try a **Midair Evade**.
 
 ## Controls
 
@@ -60,7 +62,7 @@ The mod uses the default keys even if you remap them in-game. Controller inputs 
 
 ## Updates and removal
 
-Close the game. Back up the two PAK files and the installed Lua files outside the game folder before replacing them. To [roll back to 0.5.0](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/archive/refs/tags/v0.5.0.zip), restore that version’s `IGBoostHUD.pak` and all four Lua files.
+Close the game. Back up the two PAK files and the installed Lua files outside the game folder before replacing them. Upgrading from 0.5.1 only requires replacing the four Lua files. Both PAK files are unchanged. To [roll back to 0.5.0](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/archive/refs/tags/v0.5.0.zip), restore that version’s `IGBoostHUD.pak` and all four Lua files.
 
 To uninstall, remove only the six files shown above. To [roll back to 0.4.12](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/archive/refs/tags/v0.4.12.zip), remove all four new Lua files and restore that version’s `IGGround.lua` and both PAK files. Leave shared folders and `dinput8.dll` in place.
 
@@ -68,7 +70,7 @@ To uninstall, remove only the six files shown above. To [roll back to 0.4.12](ht
 
 - **No menu?** Check the location of `dinput8.dll` and your REFramework menu key.
 - **Module not found?** Check the folder layout above. All three modules belong in `reframework/autorun/IGAscendance/`.
-- **No new moves?** Look for `IG Ascendance 0.5.1` in REFramework. Check that both PAK files are listed and `Enable controller and keyboard/mouse routes` is on.
+- **No new moves?** Look for `IG Ascendance 0.5.2` in REFramework. Check that both PAK files are listed and `Enable controller and keyboard/mouse routes` is on.
 - **Missing Boost Gauge?** Check `IGBoostHUD.pak` and the `Native boost gauge` option.
 - **Mouse 5 not working?** Release any controller buttons, close the menu and click the left and right buttons together.
 

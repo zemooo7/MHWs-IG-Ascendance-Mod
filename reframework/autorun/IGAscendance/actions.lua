@@ -2241,24 +2241,44 @@ return function(ig)
         end
         -- execAction can switch hosts before the action update. Read the resulting
         -- action and motion together, including the second clip of the dive.
-        local special = { [908] = true, [923] = true, [924] = true, [956] = true, [957] = true, [970] = true }
         local nativeGuard = { [267] = 22, [268] = 21, [350] = 50, [351] = 50, [352] = 51, [358] = 52 }
         local armor = sdk.find_type_definition("app.HunterDef.STATUS_FLAG"):get_field("HYPER_ARMOR"):get_data(nil)
         assert(armor == 8)
-        local function defense(ctrl)
+        -- HunterBasic._HyperArmor, exclusive ends. EX70 has a gap before the second hit.
+        local armorFrames = {
+            [267] = { 31, 39 }, [268] = { 31, 39 }, [350] = { 28, 37 },
+            [908] = { 0, 84 }, [923] = { 16, 41 }, [924] = { 0, 21 },
+            [956] = { 15, 51 }, [957] = { 16, 54 }, [970] = { 14, 27, 35, 45 },
+        }
+        local function defense(ctrl, incoming)
             local id = ctrl:get_CurrentActionID()
             if not id or sdk.get_native_field(id, AT, "_Category") ~= 2 or ig.layerRef:get_MotionBankID() ~= 20 then return end
             local index = sdk.get_native_field(id, AT, "_Index")
             local clip = ig.layerRef:get_MotionID()
-            local fall = ig.spinFall
-            if
-                nativeGuard[clip] ~= index
-                and not (special[clip] and clip == ig.mode and index == ig.hostIndex)
-                and not (fall and fall.source == 924 and clip == fall.clip and index == fall.host)
-            then
-                return
-            end
+            local fall, window = ig.spinFall, armorFrames[clip]
+            local jumpLand = incoming and index == 36 and clip == 183
+            local active = window and clip >= 900 and clip == ig.mode and index == ig.hostIndex
+            local falling = fall and fall.source == 924 and clip == fall.clip and index == fall.host
+            if not jumpLand and not active and not falling and nativeGuard[clip] ~= index then return end
             if ig.hunter:get_WeaponHandling() ~= ig.weapon or ig.playArea(ig.hunter) ~= ig.area then return end
+            local diveLand = (clip == 352 or clip == 358) and ig.onParryHit and ig.onParrySuccess and ig.prevDiveParry == 3
+            if incoming then
+                local frame = ig.layerRef:get_Frame()
+                if jumpLand then
+                    if not (ig.onParryHit and ig.onParrySuccess and riseResult() == 3) then return end
+                elseif window then
+                    local first = frame >= window[1] and frame < window[2]
+                    local second = window[3] and frame >= window[3] and frame < window[4]
+                    if not first and not second then return end
+                elseif not diveLand then
+                    return
+                end
+                if not ig.hunter:checkHunterStatusFlag(armor) then
+                    ig.hunter:onHunterStatusFlag(armor)
+                    note(("Armor before damage 2/%d 20/%d F%.2f seq=%d"):format(index, clip, frame, meter.seq))
+                end
+                if jumpLand then return end -- cSelfJumpLand keeps the native damage rate.
+            end
 
             -- cHunterStatus.update clears this nullable value. Retail applies it
             -- only with HYPER_ARMOR and gives the parry rate precedence.
@@ -2267,15 +2287,23 @@ return function(ig)
             rate:set_field("_HasValue", true)
             rate:set_field("_Value", 0.30)
             status:set_OverwriteHyperArmorDamageReduceRate(rate)
-            if (clip == 352 or clip == 358) and ig.onParryHit and ig.onParrySuccess and ig.prevDiveParry == 3 then
-                ig.hunter:onHunterStatusFlag(armor)
-            end
+            if diveLand and not incoming then ig.hunter:onHunterStatusFlag(armor) end
         end
+
+        -- A hit can arrive after the motion advances but before its status track
+        -- runs. Check the live frame before retail queues damage. Keep its result.
+        local hit = assert(sdk.find_type_definition("app.HunterCharacter"):get_method("evHit_Damage"))
+        assert(not hit:is_static() and #hit:get_param_types() == 1)
+        sdk.hook(hit, function(args)
+            if not ig.ready or not ig.enabled or args[2] ~= sdk.to_ptr(ig.hunter) then return end
+            if not reframework:is_drawing_ui() then guarded(defense, ig.baseController, true) end
+        end, function(ret) return ret end)
 
         local exec = assert(sdk.find_type_definition("ace.cActionController"):get_method("execAction"))
         assert(not exec:is_static() and #exec:get_param_types() == 0)
+        -- execAction also runs for unrelated actors. Filter before wrapping any object in Lua.
         sdk.hook(exec, function(args)
-            if not ig.ready or not ig.enabled or sdk.to_managed_object(args[2]) ~= ig.baseController then return end
+            if not ig.ready or not ig.enabled or args[2] ~= ig.baseControllerPtr then return end
             local st = thread.get_hook_storage()
             st.igBase = ig.baseController
             if ig.mode == 923 then st.igWindup = ig.run.id end
@@ -2767,6 +2795,11 @@ return function(ig)
             or ((target == "rise" or target == "landRise") and not ig.red)
             or (target == 908 and ig.gauge < cost)
         then
+            if ig.queued.key == "boost" then
+                note(("Boost dropped from %d/%d clip=%d F%.2f open=%d gauge=%d | %s"):format(
+                    ig.queued.c, ig.queued.i, ig.queued.src, ig.queued.at, open, math.floor(ig.gauge), ig.status
+                ))
+            end
             ig.queued = nil
         elseif
             ig.frame >= open

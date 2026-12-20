@@ -46,7 +46,7 @@ return function(ig)
     -- mcHitStop is a hunter mini-component. The game object does not own
     -- it as a via.Component. Sample speed independently of request logging.
     local function readStop()
-        if not feedback.observe or ig.run.noRate then return end
+        if ig.run.noRate then return end
         local ctrl = ig.run.stopControl
         if not ctrl then
             ctrl = ig.hunter:get_field("_MiniComponents"):get_field("_HitStop")
@@ -132,7 +132,8 @@ return function(ig)
     end
 
     function ui.updateFeedback()
-        if feedback.observe and feedback.soundCues[ig.mode] and not feedback.soundFailed then
+        if not feedback.observe then return end
+        if feedback.soundCues[ig.mode] and not feedback.soundFailed then
             local ok, err = pcall(soundTick)
             if not ok then
                 feedback.soundFailed = true
@@ -149,12 +150,11 @@ return function(ig)
     -- neither the number of callbacks nor the device setting proves motor output.
     local function watchPad(method, tag)
         sdk.hook(method, function(args)
-            if not (ig.ready and ig.enabled and ig.run) then return end
+            if not (feedback.observe and ig.ready and ig.enabled and ig.run) then return end
             local ok, err = pcall(function()
                 if sdk.to_managed_object(args[4]) ~= ig.actor then return end
                 local f = actions.liveFrame()
                 if not f then return end
-                if not feedback.observe then return end
                 local pad = sdk.to_managed_object(args[2])
                 ui.feedbackLog("pad_request " .. tag .. " on=" .. tostring(pad:get_IsVibrationOn()), f)
             end)
@@ -313,10 +313,11 @@ return function(ig)
             return
         end
         local oldC, oldD = meter.count, meter.damage
-        meter.label = string.format("Training total: %d hits, %.2f damage", count, damage)
         if count ~= oldC or damage ~= oldD then
             local kind = not oldC and "baseline" or (count < oldC or damage < oldD) and "reset" or "change"
             meter.count, meter.damage = count, damage
+            meter.label = string.format("Training total: %d hits, %.2f damage", count, damage)
+            if not feedback.observe then return true end
             log.info(
                 string.format(
                     "[IG25] Panel %s n=%d total=%.4f seq=%d run=%d clip=%d f=%.2f",
@@ -357,7 +358,7 @@ return function(ig)
         local manager = sdk.get_managed_singleton("app.GUIManager")
         local hud = manager and manager:get_HudDisplayManager()
         local control = hud and hud:findDisplayControl(id)
-        return control and control:get_Owner()
+        return control and control:get_Owner(), manager
     end
 
     -- Reuse the existing action-name text. Do not alter HUD visibility, input
@@ -727,7 +728,7 @@ return function(ig)
 
     local function bindBoostPanel()
         local object, gui, params, phase, prior, extensions, hit, scar, drawValues
-        local elapsed, retry
+        local elapsed, retry, hidden, itemBar
         local go = assert(sdk.find_type_definition("via.GameObject"))
         local create = assert(go:get_method("create(System.String)"))
         local destroy = assert(go:get_method("destroy(via.GameObject)"))
@@ -799,11 +800,11 @@ return function(ig)
             local activate = row(0, 0, { "L3", "R3" }, "KB_G")
             local attack = row(1, 2, { "R1", "R_UP", "R_RIGHT" }, "KB_Z")
             local sequence, lastDevice, on, action
-            return function()
+            return function(expanded)
                 local manager = assert(sdk.get_managed_singleton("app.GUIManager"))
                 local input = manager:get_LastInputDeviceIgnoreMouseMove()
                 local controller = input == pad
-                local available = controller or input == keyboard or input == mouse
+                local available = ig.ready and expanded and (controller or input == keyboard or input == mouse)
                 if available then
                     local seq = manager:convertFuncToIconUVSequence(input)
                     if seq ~= sequence or input ~= lastDevice then
@@ -813,7 +814,7 @@ return function(ig)
                     end
                 end
                 local sticks = available and ig.stickGuide()
-                local wheel = available and actions.route("boost") ~= nil
+                local wheel = available and not itemBar and actions.route("boost") ~= nil
                 if on ~= sticks then
                     params.State_Guide00:set_ValueState(sticks and "FADE_IN" or "FADE_OUT")
                     on = sticks
@@ -838,6 +839,21 @@ return function(ig)
             local time = slider(percent())
             local view = assert(gui:get_View())
             local root = "RootWindow/PNL_All/PNL_Scale/PNL_Pat00/"
+            -- GUI025000 binds both layouts to Gauge_Max and Gauge_Current.
+            -- Let each five-frame transition reach its resting state.
+            local layout = child(view, params.Path_State_All:get_ValueString())
+            local guide = child(view, params.Path_State_L1ON:get_ValueString())
+            local lastLayout
+            local function expand(panel, state, open)
+                local current = panel:get_PlayState()
+                if panel == layout and current ~= lastLayout and (current == "DEFAULT" or current == "SELECT") then
+                    lastLayout = current
+                    log.info("[IG25] Boost HUD layout=" .. current .. " bank=" .. ig.bank)
+                end
+                if current == (open and "DEFAULT" or "SELECT") then
+                    state:set_ValueState(open and "FOCUS" or "UNFOCUS")
+                end
+            end
             -- In GUI025000 the frame and base tracks take capacity, not stock.
             -- At frame 600 they retain three outlines even when the gauge is empty.
             local main = root .. "PNL_GaugeAll/PNL_GaugeMain/"
@@ -851,7 +867,7 @@ return function(ig)
             params.Gauge_Threshold:set_ValueFloat(cost + 0.0)
             base:set_PlayFrame(capacity)
             frame:set_PlayFrame(capacity)
-            local stock
+            local stock, current, timer, target
             local consume = child(view, params.Path_State_Consume:get_ValueString())
             local recovery = child(view, root .. "PNL_GaugeAll/PNL_GaugeMain/PNL_GaugeParts00/PNL_GaugeMain00/PNL_BoostHeal")
             local extension = child(view, root .. "PNL_Symbol/PNL_TimerHeal")
@@ -861,28 +877,46 @@ return function(ig)
                 state:set_ValueState(clip)
             end
             local drawKeys
-            local function keys()
+            local function keys(expanded)
                 if not drawKeys then drawKeys = bindKeys(view) end
-                drawKeys()
+                drawKeys(expanded)
             end
-            return function()
-                local dt = ig.actor:get_Transform():get_DeltaTime() / 60
-                energy:setTargetValue(ig.gauge + 0.0)
-                time:setTargetValue(percent())
-                energy:update(dt)
-                time:update(dt)
-                local timer = time:get_Value()
-                local current = energy:get_Value()
-                params.Gauge_Current:set_ValueFloat(current)
-                fill:set_PlayFrame(current)
-                full:set_PlayFrame(current)
-                local count = math.floor(current / cost)
-                if stock ~= count then
-                    stock = count
-                    log.info(("[IG25] Boost HUD slots=%d/%d value=%.2f"):format(stock, capacity // cost, current))
+            return function(reopened, screen)
+                -- Share the kinsect HUD's native open/close timer.
+                local manager = screen:get_field("_GaugeOpenManager")
+                local boosted = combat.boosting()
+                local expanded = boosted or ig.hunter:get_IsCombat() or manager:get_field("_IsOpenGaugeEx")
+                expand(layout, params.State_All, expanded)
+                expand(guide, params.State_L1ON, manager:get_field("_IsOpenGauge"))
+                -- Compare with the same single-precision value the native slider returns.
+                -- Keep updating until interpolation finishes, including during hit stop.
+                if not phase or ig.gauge ~= prior then
+                    target = ig.single(ig.gauge)
+                    energy:setTargetValue(target)
                 end
-                params.Gauge_Timer:set_ValueFloat(timer)
-                local nextPhase = combat.boosting() and "BOOST" or ig.gauge >= cost and "ACTIVE" or "CHARGE"
+                local remaining = percent()
+                if reopened or current ~= target or timer ~= remaining then
+                    local dt = ig.actor:get_Transform():get_DeltaTime() / 60
+                    if reopened or current ~= target then
+                        energy:update(dt)
+                        current = energy:get_Value()
+                        params.Gauge_Current:set_ValueFloat(current)
+                        fill:set_PlayFrame(current)
+                        full:set_PlayFrame(current)
+                        local count = math.floor(current / cost)
+                        if stock ~= count then
+                            stock = count
+                            log.info(("[IG25] Boost HUD slots=%d/%d value=%.2f"):format(stock, capacity // cost, current))
+                        end
+                    end
+                    if reopened or timer ~= remaining then
+                        time:setTargetValue(remaining)
+                        time:update(dt)
+                        timer = time:get_Value()
+                        params.Gauge_Timer:set_ValueFloat(timer)
+                    end
+                end
+                local nextPhase = boosted and "BOOST" or ig.gauge >= cost and "ACTIVE" or "CHARGE"
                 if phase then
                     if ig.gauge < prior then pulse(consume, params.State_Consume, "CONSUME") end
                     if gain.extensions > extensions then pulse(extension, params.State_TimerHeal, "HEAL") end
@@ -897,7 +931,7 @@ return function(ig)
                 end
                 prior, extensions, hit, scar = ig.gauge, gain.extensions, gain.hitUntil, gain.scarUntil
                 if keys then
-                    local ok, result = pcall(keys)
+                    local ok, result = pcall(keys, expanded)
                     if not ok then
                         log.info("[IG25] Boost guides disabled " .. tostring(result))
                         params.State_Guide00:set_ValueState("DISABLE")
@@ -908,14 +942,24 @@ return function(ig)
             end
         end
 
-        local function update(screen)
+        local function update(screen, manager)
             if object and not object:get_Valid() then clear() end
+            -- GUI025000 closes for UI020600 or the fully expanded item bar.
+            -- The regular item bar only hides the Boost Action prompt.
+            if screen and ig.boostHud then
+                local guide = manager:get_ActionGuide()
+                itemBar = guide and guide:get_IsOpenItemSlider()
+                if not guide or manager:isOpenGUI(101) or (itemBar and guide:get_IsAllOpenItemSlider()) then
+                    screen = nil
+                end
+            end
             if not screen or not ig.boostHud then
                 if object then
                     if not ig.hunter or not ig.enabled or not ig.boostHud then
                         clear()
-                    else
+                    elseif not hidden then
                         object:set_DrawSelf(false)
+                        hidden = true
                     end
                 end
                 return
@@ -933,7 +977,7 @@ return function(ig)
             end
             -- The source prefab enables drawing while the view is loading.
             -- Reopen it here too if the kinsect panel was hidden during load.
-            object:set_DrawSelf(true)
+            if not params or hidden then object:set_DrawSelf(true) end
             if not gui:get_Ready() then
                 -- On a cold load set_Asset can return before the view exists.
                 -- Rebind the same holder as in LumineBot/Ascendance hud.lua.
@@ -956,6 +1000,9 @@ return function(ig)
                     "Gauge_Timer",
                     "State_GaugeMode",
                     "State_All",
+                    "Path_State_All",
+                    "State_L1ON",
+                    "Path_State_L1ON",
                     "State_Guide00",
                     "State_Guide01",
                     "State_GaugeHeal",
@@ -973,15 +1020,15 @@ return function(ig)
                 params.Num_AddTimer:set_ValueUnsignedInt(0)
                 params.State_Guide00:set_ValueState("DISABLE")
                 params.State_Guide01:set_ValueState("DISABLE")
-                params.State_All:set_ValueState("SELECT")
                 drawValues = bindValues()
                 log.info("[IG25] Boost HUD bound GUI025000")
             end
-            drawValues()
+            drawValues(hidden, screen)
+            hidden = false
         end
         re.on_script_reset(clear)
-        return function(screen)
-            local ok, why = pcall(update, screen)
+        return function(screen, manager)
+            local ok, why = pcall(update, screen, manager)
             if not ok then
                 ig.boostHudError = tostring(why)
                 log.info("[IG25] Boost HUD disabled " .. ig.boostHudError)
@@ -998,28 +1045,30 @@ return function(ig)
         end
         local state
         local function kinsectPanel()
-            if not ig.ready or not ig.enabled or state == "error" then return end
-            local screen = hudPanel(71) -- UI020027, kinsect
+            -- readHunter keeps the local IG owner while action input is suspended.
+            -- GUI025000 has its own visibility, independent of UI020027 opening.
+            if not ig.hunter or not ig.enabled or ig.armed == false or reframework:is_drawing_ui() or state == "error" then return end
+            local screen, manager = hudPanel(71) -- UI020027, kinsect
             local open = screen and screen:get_IsVisible()
-            local visible = open and screen:isHudVisible()
-            local nextState = visible and "visible" or open and "hidden" or screen and "closed" or "missing"
+            local visible = screen and screen:isHudVisible()
+            local nextState = not screen and "missing" or not visible and "hidden" or open and "visible" or "closed"
             if state ~= nextState then
                 state = nextState
                 log.info("[IG25] Kinsect HUD " .. state)
             end
-            if visible then return screen end
+            if visible then return screen, manager, open end
         end
         -- A registered virtual method hook doesn't guarantee a visible-update
         -- callback. Read the live HUD after the game updates its controls.
         re.on_application_entry("UpdateBehavior", function()
             ui.updateGuide()
-            local read, screen = pcall(kinsectPanel)
+            local read, screen, manager, open = pcall(kinsectPanel)
             if not read then
                 log.info("[IG25] Kinsect HUD unavailable " .. tostring(screen))
                 state, screen = "error", nil
             end
-            ui.redPanel(screen)
-            if not ig.boostHudError then drawGauge(screen) end
+            if ig.ready and open then ui.redPanel(screen) end
+            if not ig.boostHudError then drawGauge(screen, manager) end
         end)
         log.info("[IG25] HUD manager binding ready")
     end

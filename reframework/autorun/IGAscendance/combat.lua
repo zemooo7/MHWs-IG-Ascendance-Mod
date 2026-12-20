@@ -231,30 +231,29 @@ return function(ig)
                 if sdk.to_managed_object(args[2]) ~= ig.weapon then return end
                 local state = sdk.to_int64(args[3]) & 0xffffffff
                 local id = ig.hunter:get_BaseActionController():get_CurrentActionID()
-                if id and sdk.get_native_field(id, AT, "_Category") == 2 and sdk.get_native_field(id, AT, "_Index") == 50 then
-                    ig.diveParry = state
+                local index = id and sdk.get_native_field(id, AT, "_Category") == 2 and sdk.get_native_field(id, AT, "_Index")
+                local at = actions.liveFrame()
+                if index == 50 or not at then
+                    local fall = ig.spinFall
+                    local layer = ig.layerRef
+                    if index == 50 then
+                        ig.diveParry = state
+                    elseif fall and fall.source == 924 and index == fall.host
+                        and layer:get_MotionBankID() == 20 and layer:get_MotionID() == fall.clip then
+                        fall.riseResult = state
+                    end
+                    if index and state > 0 then
+                        note(("Parry event 2/%d %d/%d F%.2f event=%s state=%s seq=%d"):format(
+                            index, layer:get_MotionBankID(), layer:get_MotionID(), layer:get_Frame(),
+                            name, ig.parryNames[state] or state, meter.seq
+                        ))
+                    end
                     return
                 end
-                if not r and not (ig.spinFall and ig.spinFall.source == 924) then return end
-                local at = actions.liveFrame()
-                if not r or ig.mode == 970 or ig.mode == 923 or ig.mode == 924 then
-                    local fall = ig.spinFall
-                    local action = ig.hunter:get_BaseActionController():get_CurrentActionID()
-                    if
-                        sdk.get_native_field(action, AT, "_Category") ~= 2
-                        or sdk.get_native_field(action, AT, "_Index") ~= (fall and fall.host or ig.hostIndex)
-                    then
-                        return
-                    end
-                    if fall then
-                        if ig.layerRef:get_MotionBankID() == 20 and ig.layerRef:get_MotionID() == fall.clip then
-                            fall.riseResult = state
-                        end
-                        return
-                    end
-                    if at then r.riseResult = state end
+                if ig.mode == 970 or ig.mode == 923 or ig.mode == 924 then
+                    if index ~= ig.hostIndex then return end
+                    r.riseResult = state
                 end
-                if not at then return end
                 if not ig.parryNames[state] or state == 0 then return end
                 -- WAIT carries the other object. The later result has only
                 -- a state, so report the last observed WAIT, not a target match.
@@ -298,7 +297,7 @@ return function(ig)
     end
 
     local function impactFields(info, attack)
-        if not attack or not feedback.observe then return "" end
+        if not attack then return "" end
         local value = ""
         local ok, kind = pcall(function() return attack:get_HitStopTypeFixed() end)
         if ok and type(kind) == "number" then value = value .. " stopFixed=" .. tostring(kind & 0xffffffff) end
@@ -809,6 +808,7 @@ return function(ig)
         ig.gauge = math.min(600, ig.gauge + value)
         gain.hitLabel = string.format("%s +%.3f", scar and "Wound hit" or weak and "Weak hit" or "Hit", ig.gauge - old)
         gain.hitUntil = os.clock() + 1.5
+        if not feedback.observe then return end
         log.info(
             string.format(
                 "[IG25] Gain hit seq=%d run=%d raw=%.3f fix=%.3f rate=%.2f weak=%d boosted=%d added=%.4f gauge=%.4f part=%d wound=%d",
@@ -941,8 +941,6 @@ return function(ig)
         local id, multi = info:get_HitID(), info:get_MultiHitCount()
         local attack = info:get_AttackData()
         local raw = attack and attack:get_OriginalAttack()
-        local ok, hint = pcall(collisionHint, info, raw)
-        local captured, impact = pcall(impactFields, info, attack)
         local tracked, contact = pcall(recordContact, info, attack, raw, id, multi, at)
         if not tracked then
             if not gain.accountError then
@@ -956,6 +954,9 @@ return function(ig)
                 note("Hit gain fields unavailable")
             end
         end
+        if not feedback.observe then return end
+        local ok, hint = pcall(collisionHint, info, raw)
+        local captured, impact = pcall(impactFields, info, attack)
         -- Use the live window key. Reconstructing it later from a rounded frame can
         -- select the wrong hit when two consecutive intervals share an attack ID.
         local key = tracked and contact and (" windowKey=" .. contact) or ""
@@ -978,6 +979,7 @@ return function(ig)
                     ig.hits = ig.hits + 1
                     local at = actions.liveFrame()
                     local ok, detail = pcall(hitDescription, args[3], at)
+                    if ok and not feedback.observe then return end
                     local label = at and ("EX" .. (ig.mode - 900)) or ("native" .. ig.layerRef:get_MotionID())
                     local run = at and meter.id or 0
                     log.info(
@@ -987,7 +989,7 @@ return function(ig)
                             at or ig.layerRef:get_Frame(),
                             meter.seq,
                             run,
-                            ok and detail or " fields=unavailable"
+                            ok and detail or (" fields=unavailable " .. tostring(detail))
                         )
                     )
                 end)
@@ -1252,6 +1254,7 @@ return function(ig)
     -- Retail lacks bug/49. Give a confirmed local EX15/16 bug/3 flight the
     -- tornado update and contact budget. Keep the native dust type and shell resolution.
     function combat.bindDust()
+        local autoHit, placing
         local function record(s)
             if feedback.observe then log.info("[IG25] Dust " .. s .. " seq=" .. meter.seq) end
         end
@@ -1260,8 +1263,9 @@ return function(ig)
             local ok, result = pcall(fn, ...)
             if ok then return result end
             ig.dustError = tostring(result)
+            autoHit, placing = nil, nil
             ig.dust, ig.clouds, ig.ignitions = nil, nil, nil
-            if ig.ready then note("Dust unavailable " .. ig.dustError) end
+            if ig.dustOwner then note("Dust unavailable " .. ig.dustError) end
         end
         local function insectAction(bug)
             if not bug or bug:get_IsReserve() or bug:get_Hunter() ~= ig.hunter then return end
@@ -1307,15 +1311,6 @@ return function(ig)
                 ig.dust = nil
             end
         end
-        function combat.dustTick()
-            if not ig.ready or not (feedback.observe or pierce.burst or pierce.stack) then ig.clouds = nil end
-            if not ig.ready or not pierce.stack then ig.ignitions = nil end
-            if not ig.ready then
-                ig.dust = nil
-                return
-            end
-            if ig.dust then watch(track) end
-        end
         -- Preserve the original single-precision boundary at 30/60/120 Hz.
         local function insectUpdate(obj)
             local r = ig.dust
@@ -1323,15 +1318,14 @@ return function(ig)
             track()
             if ig.dust and r.cool > 0 then r.cool = single(r.cool - single(obj:get_DeltaTime() * single(1 / 60))) end
         end
-        -- Retail requests createDust synchronously inside a successful 0/9
-        -- contact. Keep only its position and owner, never the pooled HitInfo.
-        local autoHit, placing
+        -- HitInfo belongs to this evAttackPostProcess callback. Pass it only
+        -- to the synchronous createShell call, never to a delayed onStart.
         local function insectHit(obj, args)
-            if pierce.stack and obj == ig.weapon:get_Insect() and insectAction(obj) == 9 then
+            if obj == ig.weapon:get_Insect() and insectAction(obj) == 9 then
                 local info = sdk.to_managed_object(args[3])
                 local target = info:get_DamageOwner()
                 if target then
-                    autoHit = { kind = obj:get_DustType(), pos = info:get_Position(), target = target:get_address() }
+                    autoHit = { kind = obj:get_DustType(), pos = info:get_Position(), target = target:get_address(), info = info }
                     thread.get_hook_storage().igAutoDust = true
                 end
                 return
@@ -1365,13 +1359,14 @@ return function(ig)
             if kind < 0 or kind >= 4 then return end
             r.attempts = r.attempts + 1
             r.cool = single(0.1)
-            -- Copy only value types. Give the retail callback first chance to
-            -- create dust, then issue at most one request for this contact.
-            r.pending = { kind = kind, pos = info:get_Position(), rot = obj:get_GameObject():get_Transform():get_Rotation() }
-            if pierce.stack then
-                local target = info:get_DamageOwner()
-                if target then r.pending.target = target:get_address() end
-            end
+            local target = info:get_DamageOwner()
+            r.pending = {
+                kind = kind,
+                pos = info:get_Position(),
+                rot = obj:get_GameObject():get_Transform():get_Rotation(),
+                target = target and target:get_address(),
+                info = info,
+            }
             thread.get_hook_storage().igFlight = r
         end
         local function finishHit()
@@ -1383,8 +1378,8 @@ return function(ig)
             r.pending = nil
             track()
             if not pierce.powder or r ~= ig.dust then return end
-            if hit.target and pierce.stack then
-                if combat.mergeDust(hit) then return end
+            if hit.target then
+                if pierce.stack and combat.mergeDust(hit) then return end
                 placing = hit
             end
             ig.weapon:createDust(hit.kind, hit.pos, hit.rot)
@@ -1394,22 +1389,25 @@ return function(ig)
         local function create(obj, args)
             if obj ~= ig.weapon then return end
             local kind = sdk.to_int64(args[3]) & 0xffffffff
-            if autoHit and autoHit.kind == kind then
-                local hit = autoHit
-                autoHit = nil
-                if combat.mergeDust(hit) then
-                    record("auto merged kind=" .. kind)
+            local r = ig.dust
+            local hit = autoHit or (r and r.pending)
+            if hit and hit.kind == kind then
+                local source = autoHit and "auto" or "native"
+                if autoHit then
+                    autoHit = nil
+                else
+                    r.pending = nil
+                    record("native run=" .. r.run .. " n=" .. r.attempts)
+                end
+                if hit.target and pierce.stack and combat.mergeDust(hit) then
+                    record(source .. " merged kind=" .. kind)
                     return sdk.PreHookResult.SKIP_ORIGINAL
                 end
-                -- Let the game create exactly this shell. Bind its return by ticket.
-                placing = hit
-                thread.get_hook_storage().igAutoCreate = true
-                record("auto create kind=" .. kind)
-            end
-            local r = ig.dust
-            if r and r.pending then
-                r.pending = nil
-                record("native run=" .. r.run .. " n=" .. r.attempts)
+                if hit.target then
+                    placing = hit
+                    thread.get_hook_storage().igDustCreate = true
+                end
+                record(source .. " create kind=" .. kind)
             end
             record("createRequest kind=" .. kind)
         end
@@ -1447,37 +1445,71 @@ return function(ig)
                 and not shell:isPostDestroyRequest()
                 and not shell:isRequestDestroyWait()
         end
-        -- Retail has no ActionIntValue. Read it from the matching RCOL entry
-        -- before evDmgProcess destroys the parent, even on a non-EX attack.
+        -- The beta stops accepting new hits at 30s, then keeps the shell
+        -- alive for 5s. The area burst still sees it during that interval.
+        local lifetime = 30
+        local function expired(s)
+            if not s.expired and s.shell:get_field("_LifeTimer"):get_field("_Timer") >= lifetime then
+                s.expired = true
+                s.shell:get_field("_CallEffectComponent"):finishLoopCommonEffect(1) -- BODY_LOOP
+                record("expired id=" .. s.serial)
+            end
+            return s.expired
+        end
+        local function updateClouds()
+            for _, cloud in pairs(ig.clouds) do
+                local s = cloud.stack
+                if s and not s.expired and not cloud.direct and not cloud.sent then expired(s) end
+            end
+        end
+        function combat.dustTick()
+            if not ig.ready then ig.dust = nil end
+            if not ig.dustOwner then return end
+            if not ig.ready and reframework:is_drawing_ui() then
+                ig.clouds, ig.ignitions = nil, nil
+                return
+            end
+            if not (feedback.observe or pierce.burst or pierce.stack) then ig.clouds = nil end
+            if not pierce.stack then ig.ignitions = nil end
+            if ig.dust then watch(track) end
+            if ig.clouds and pierce.stack then watch(updateClouds) end
+        end
+        -- The attack object identifies a player/weapon collision. The owner
+        -- identifies the hunter. A projectile can have a hunter as its owner.
         local function center(cloud, shell, ptr, st, before)
             local info = sdk.to_managed_object(ptr)
-            if not info or info:get_AttackOwner() ~= ig.actor or info:getActualAttackOwner() ~= ig.actor or not open(shell) then
+            local obj = info:get_AttackObj()
+            if not obj or obj:get_TagValue() & 0x210000 == 0 then
+                st.igPass = "non-weapon"
+                st.igReject = before
                 return
             end
             local attack = info:get_AttackData()
-            if
-                not attack
-                or attack:get_type_definition():get_full_name() ~= "app.cAttackParamPl"
-                or attack:get_field("_WeaponType") ~= 10
-            then
-                return
-            end
-            local sensor = attack:get_field("_IsSensor")
+            local player = attack and attack:get_type_definition():get_full_name() == "app.cAttackParamPl"
+            local sensor = player and attack:get_field("_IsSensor")
             if before and not sensor then return end
             local index = info:get_AttackIndex()
-            local ref = lookupContact(index, attack:get_OriginalAttack())
+            -- Retail has no ActionIntValue. Use the original collision entry,
+            -- including when the hunter has already changed motions.
+            local ref = player and attack:get_field("_WeaponType") == 10 and lookupContact(index, attack:get_OriginalAttack())
             local clip = ig.layerRef:get_MotionID()
+            if not ref or ref[3] < 1 or ref[3] > 4 or ref[4] ~= (sensor and 1 or 0) or (sensor and ref[3] ~= 4) then
+                st.igPass = "blocked clip=" .. clip .. " index=" .. tostring(index and index:get_field("_Index"))
+                return
+            end
+            local owner = info:get_AttackOwner()
+            if not owner or owner:get_TagValue() & 0x10000 == 0 then
+                st.igPass = "non-hunter"
+                return
+            end
             if sensor then
-                if not ref or ref[1] ~= 940 or ref[3] ~= 4 or ref[4] ~= 1 then return end
                 if before then
                     st.igSensor = clip
                     return
                 end
                 record("trigger req=940 clip=" .. clip)
-            elseif not ref or ref[3] < 1 or ref[3] > 4 or ref[4] ~= 0 then
-                st.igPass = "blocked clip=" .. clip .. " index=" .. tostring(index and index:get_field("_Index"))
-                return
             end
+            if info:getActualAttackOwner() ~= ig.actor then return end
             local pos = position(shell)
             if pos then st.igCenter = { cloud = cloud, shell = shell, pos = pos, info = info, request = ref[1] } end
         end
@@ -1521,6 +1553,21 @@ return function(ig)
             if not shell or not owned(shell) or not children[shell:get_NameHash() & 0xffffffff] then return end
             local setup = shell:get_Setting()
             if not setup or setup:get_ShootingInfo() ~= pending.ticket then return end
+            -- IGGallery gives each parent the same MeshAttach as a marking
+            -- hit. Let the engine follow the surface and update the collider.
+            local parts = shell:get_field("_MiniCompUpdator"):get_field("_MiniComponentsList")
+            local items, mesh = parts:get_field("_Array")
+            for i = 0, parts:get_field("_Count") - 1 do
+                local part = items:get_element(i)
+                if part and part:get_type_definition():get_full_name() == "app.mcShellMeshAttach" then
+                    mesh = part
+                    break
+                end
+            end
+            assert(mesh, "Missing powder MeshAttach. Update IGGallery.pak and restart the game.")
+            mesh:setupManualMeshConst(placing.info)
+            if feedback.observe then record("mesh kind=" .. pending.kind .. " setup=" .. tostring(mesh:get_IsSetupSuccessed())) end
+            if not pierce.stack then return end
             ig.clouds = ig.clouds or {}
             ig.clouds[shell:get_address()] = pending
             record("bound kind=" .. pending.kind)
@@ -1528,7 +1575,7 @@ return function(ig)
         local function refresh(shell)
             local timer = shell:get_field("_LifeTimer")
             if not timer:get_field("_Enabled") or timer:get_field("_IsTimeOut") then return false end
-            timer:set_field("_Limit", 30.0)
+            timer:set_field("_Limit", lifetime + 5)
             timer:set_field("_Timer", 0.0)
             shell:set_field("_LifeTimer", timer)
             return true
@@ -1546,6 +1593,7 @@ return function(ig)
             end
             serial = serial + 1
             cloud.stack = {
+                shell = shell,
                 target = pending.target,
                 kind = pending.kind,
                 value = value,
@@ -1610,7 +1658,7 @@ return function(ig)
                 local s = cloud.stack
                 if s and s.target == hit.target and s.kind == hit.kind then
                     local shell, d = nearby(key, cloud, hit.pos, 4)
-                    if shell and (not best or d < best or (d == best and s.serial < nearest.serial)) then
+                    if shell and not expired(s) and (not best or d < best or (d == best and s.serial < nearest.serial)) then
                         nearest, chosen, best = s, shell, d
                     end
                 end
@@ -1692,16 +1740,19 @@ return function(ig)
             if not owned(shell) then return end
             if result then
                 local st = thread.get_hook_storage()
-                if (label == "trigger" or label == "dustPre") and pierce.burst then
+                if label == "trigger" or label == "dustPre" then
                     local cloud = ig.clouds and ig.clouds[shell:get_address()]
                     if cloud and cloud.obj == obj and cloud.hash == (shell:get_NameHash() & 0xffffffff) then
                         if cloud.forwarding then return end
-                        if label == "dustPre" then return center(cloud, shell, args[3], st, true) end
-                        -- A queued collision can still reach a consumed cloud.
-                        if (cloud.direct or cloud.sent) and shell:isRequestDestroy() then
+                        local before = label == "dustPre"
+                        if cloud.stack and expired(cloud.stack) then
+                            st.igPass, st.igReject = "expired", before
+                        elseif not pierce.burst then
+                            return
+                        elseif not open(shell) then
                             st.igPass = "consumed"
                         else
-                            center(cloud, shell, args[3], st)
+                            center(cloud, shell, args[3], st, before)
                         end
                         if st.igPass then return sdk.PreHookResult.SKIP_ORIGINAL end
                     end
@@ -1778,7 +1829,7 @@ return function(ig)
             if st.igPass then
                 record(st.igPass)
                 st.igPass = nil
-                return sdk.to_ptr(2) -- RESULT.PASS, no ignition or destruction
+                return sdk.to_ptr(st.igReject and 1 or 2) -- FAILURE in pre, otherwise PASS
             end
             local label = st.igDust
             st.igDust = nil
@@ -1793,6 +1844,11 @@ return function(ig)
             if tier and result == 0 then applyTier(tier) end
         end
         local function hookEvent(class, name, arity, fn, label, result)
+            -- Keep destruction, child pairing and hit resolution together during reactions.
+            local shellHook = fn == shellEvent or fn == beginChild
+            local function active()
+                return ig.enabled and (ig.ready or (shellHook and (ig.clouds or ig.ignitions)))
+            end
             local m = assert(sdk.find_type_definition("app." .. class):get_method(name))
             assert(m:get_name() == name and not m:is_static() and #m:get_param_types() == arity, name)
             if arity == 1 then assert(m:get_param_types()[1]:get_full_name() == "app.HitInfo", name) end
@@ -1832,13 +1888,15 @@ return function(ig)
                 end
                 if fn == insectUpdate and not ig.dust then return end
                 if
-                    ig.ready
-                    and ig.enabled
+                    active()
                     and ig.weapon
                     and ig.actor
                     and not ig.dustError
                     and (
                         feedback.observe
+                        or fn == insectHit
+                        or fn == create
+                        or fn == beginCloud
                         or pierce.stack
                         or (fn == shellEvent and pierce.burst)
                         or (fn ~= shellEvent and pierce.powder)
@@ -1849,9 +1907,9 @@ return function(ig)
             end, function(ret)
                 if fn == insectHit and thread.get_hook_storage().igAutoDust then
                     autoHit = nil
-                elseif fn == create and thread.get_hook_storage().igAutoCreate then
+                elseif fn == create and thread.get_hook_storage().igDustCreate then
                     placing = nil
-                elseif ig.ready and ig.enabled then
+                elseif active() then
                     if fn == insectHit and ig.dust then
                         watch(finishHit)
                     elseif fn == beginCloud and placing then

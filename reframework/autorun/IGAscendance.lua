@@ -4,7 +4,7 @@
 -- mode is the active custom move. expect tracks a requested action until the controller confirms it.
 -- pressed is the latest input. queued retains an accepted input until its window opens.
 local ig = {
-    version = "0.5.2",
+    version = "0.5.3",
     actions = {},
     combat = {},
     ui = {},
@@ -40,7 +40,7 @@ local ig = {
     gain = { limit = 24, extensions = 0, scars = {}, seen = {}, enabled = true },
     mark = { enabled = true },
     pierce = { enabled = true, powder = true, burst = true, stack = true, entries = 0 },
-    feedback = { observe = true },
+    feedback = { observe = false },
     mask = {},
     actionType = sdk.find_type_definition("ace.ACTION_ID"),
     nativeHolds = true,
@@ -143,7 +143,7 @@ end
 
 local function leave()
     combat.endEvade(true)
-    ig.baseController = nil
+    ig.baseController, ig.baseControllerPtr = nil, nil
     ig.settingClip, ig.settingLevel = nil, nil
     ig.diveParry, ig.prevDiveParry = nil, nil
     ig.passiveArmor, ig.stickInput = nil, nil
@@ -152,7 +152,7 @@ local function leave()
     ig.flightPending, ig.insectFlight = nil, nil
     ig.resume = true
     ig.redWait = nil
-    ig.dust, ig.clouds, ig.ignitions = nil, nil, nil
+    ig.dustOwner, ig.dust, ig.clouds, ig.ignitions = nil, nil, nil, nil
     ig.capable, ig.boundWeapon, ig.actor, ig.aim, ig.dodgeDown = false, nil, nil, false, nil
     ig.yAt, ig.bAt = nil, nil
     pierce.entered, pierce.clip, pierce.lastRequest = nil, nil, nil
@@ -188,7 +188,10 @@ end
 
 function ig.readSource(layer)
     local ctrl = ig.hunter:get_BaseActionController()
-    ig.baseController = ctrl
+    if ctrl ~= ig.baseController then
+        ig.baseController = ctrl
+        ig.baseControllerPtr = ctrl and sdk.to_ptr(ctrl)
+    end
     local a = ctrl and ctrl:get_CurrentActionID()
     if not a then return end
     ig.category, ig.actionIndex = sdk.get_native_field(a, AT, "_Category"), sdk.get_native_field(a, AT, "_Index")
@@ -689,7 +692,11 @@ local function capture(downMask, raw, command)
         ig.reset()
         return
     end
-    if key == "boost" and not e then note("Not accepted | gauge " .. math.floor(ig.gauge) .. " | " .. ig.status) end
+    if key == "boost" and not e then
+        note(("Not accepted | gauge %d cool %.2f pending %s | %s"):format(
+            math.floor(ig.gauge), ig.cool, tostring(ig.expect ~= nil), ig.status
+        ))
+    end
     -- A successful pre-cancel keeps its opening frame. Repeated edges and
     -- valid lower-priority branches must not also reach the retail host.
     if ig.queued and e then
@@ -721,18 +728,19 @@ local function capture(downMask, raw, command)
         -- ONCE waits for release while charge is enabled.
         -- P18 is a separate AIM + ATTACK_01 trigger.
         local waitB = ig.mode and key == "b" and e[4] ~= "upper" and ig.hunter:checkWeaponContinueFlag(92)
-        -- Let the second face button promote an uncommitted single to a chord.
-        if
-            not waitB
+        -- The pad can complete Y+B with RB last. Reuse the two-frame
+        -- chord delay only where the higher-priority follow-up is legal.
+        local mayBoost = key == "pair" and not ig.pcFrame and ig.category == 2 and actions.route("boost")
+        local mayPair = not waitB
             and (key == "y" or key == "b")
             and (
                 ig.landFrom
                 or (not ig.mode and (e[4] == "second" or e[4] == "slash"))
                 or ig.mode and actions.edges[ig.mode] and actions.edges[ig.mode].pair
             )
-        then
-            local open = math.max(e[2], ig.frame + 2)
-            if open < e[3] then e = { e[1], open, e[3], e[4] } end
+        if mayBoost or mayPair then
+            local open = ig.frame + 2
+            if open > e[2] and open < e[3] then e = { e[1], open, e[3], e[4], live = e.live } end
         end
         ig.pressed = { key = key, rule = e, src = ig.mode or ig.clip, c = ig.category, i = ig.actionIndex, at = ig.frame }
         if waitB then
@@ -762,7 +770,9 @@ local function capture(downMask, raw, command)
         ig.locked = (ig.locked or 0) | bits
         ig.clearNext = true
         note("Accepted " .. key .. " | " .. ig.status)
-        if key == "boost" then note("Boost aim=" .. tostring(ig.aim) .. " F" .. tostring(ig.frame)) end
+        if key == "boost" then
+            note(("Boost aim=%s F%.2f pre=%d open=%d end=%d"):format(tostring(ig.aim), ig.frame, e[1], e[2], e[3]))
+        end
     end
 end
 -- Read the Beta melee defaults at UpdateHID. Never write keyboard/mouse
@@ -842,7 +852,8 @@ do
             muted = true
         end
         if muted then
-            muted = raw ~= 0
+            -- Holding Focus alone must not block the next attack after input resumes.
+            muted = (raw & ~mask.LT) ~= 0
             prev, physical, blocked = raw, 0, 0
             ig.resume = true
             ig.dodgeDown, ig.yAt, ig.bAt = nil, nil, nil
@@ -929,12 +940,22 @@ local function sample(command, op)
     end
 end
 
+local function consumeComboCommand(result, cmd)
+    local normal, cancel = result:checkNormalCommand(cmd), result:checkCancelCommand(cmd)
+    if normal then result:get_field("_CommandResultNormal"):call("off(System.Int32)", cmd) end
+    if cancel then result:get_field("_CommandResultCancel"):call("off(System.Int32)", cmd) end
+    if normal or cancel then note(("Combo consumed cmd=%d | %s"):format(cmd, ig.describeAction())) end
+end
+
 local function hook()
     local t = assert(sdk.find_type_definition("app.cHunterOperation"))
     local entry = assert(t:get_method("updateCommand"))
     assert(not entry:is_static())
     local clear = sdk.find_type_definition("app.cPlayerCommandResult"):get_method("clearResult")
     local logged = false
+    -- Beta groups 1/2/5 put BOOST_ACTION_SINGLE ahead of Y, B, Y+B,
+    -- focus strike and the two RB sheathe commands.
+    local boostConflicts = { 22, 24, 26, 63, 20, 21 }
     local canClear = thread and thread.get_hook_storage and clear and not clear:is_static() and #clear:get_param_types() == 0
     sdk.hook(entry, function(args)
         if not ig.hunter or not ig.ready or not ig.enabled then return end
@@ -953,11 +974,14 @@ local function hook()
                 if (air or (ig.expect and ig.expect.spinKey) or ig.aimCount >= 3) and not reframework:is_drawing_ui() then
                     thread.get_hook_storage().airResult = op:get_field("_CommandResult")
                 end
-                if ig.mode == 923 and (ig.hostIndex == 21 or ig.hostIndex == 22) and not reframework:is_drawing_ui() then
+                local edge = ig.pressed or ig.queued
+                local landing = (ig.mode == 970 or ig.mode == 923) and (ig.hostIndex == 51 or ig.hostIndex == 52)
+                local hold = ig.mode == 923 and (ig.hostIndex == 21 or ig.hostIndex == 22)
+                local pair = edge and edge.key == "pair" and edge.rule[4] == "landRise"
+                if (landing or hold or pair) and not reframework:is_drawing_ui() then
                     thread.get_hook_storage().riseResult = op:get_field("_CommandResult")
                 end
                 if mark.tap then thread.get_hook_storage().rtResult = op:get_field("_CommandResult") end
-                local edge = ig.pressed or ig.queued
                 if
                     ig.mode == 931
                     and ig.hostIndex == 31
@@ -967,7 +991,21 @@ local function hook()
                 then
                     thread.get_hook_storage().markResult = op:get_field("_CommandResult")
                 end
-                if ig.clearNext then thread.get_hook_storage().ig02 = op:get_field("_CommandResult") end
+                -- P50 and P5 own Y through the action change. The retail host
+                -- can see the command again after the initial HID capture.
+                local y = edge and edge.key == "y" and (edge.src == 908 or edge.src == 931)
+                local pending = ig.expect
+                local third = pending and pending.srcMid == 931 and pending[1] == 2
+                    and (pending[2] == 7 or pending[2] == 2)
+                local neutral = ig.mode == 910 and ig.run.last < actions.edges[910].y[1]
+                if (y or third or neutral) and not reframework:is_drawing_ui() then
+                    thread.get_hook_storage().comboResult = op:get_field("_CommandResult")
+                end
+                if edge and edge.key == "boost" and edge.c == 2 and not reframework:is_drawing_ui() then
+                    thread.get_hook_storage().boostResult = op:get_field("_CommandResult")
+                elseif ig.clearNext and not y then
+                    thread.get_hook_storage().ig02 = op:get_field("_CommandResult")
+                end
             end
             ig.clearNext = false
         end)
@@ -977,6 +1015,23 @@ local function hook()
                 local st = thread.get_hook_storage()
                 local result = st.ig02
                 st.ig02 = nil
+                local combo = st.comboResult
+                st.comboResult = nil
+                if combo and ig.readSource(ig.layerRef) and ig.bank == 20 and ig.category == 2 then
+                    local pending = ig.expect
+                    if ig.mode == 910 and actions.isHost() and (ig.clip == 910 or (not ig.seen and ig.clip == 908)) then
+                        -- EX10 reuses the wheel's host. The new motion ID precedes
+                        -- its frame counter, so use the blend entry until observed.
+                        local at = ig.seen and ig.frame or ig.run.start
+                        local windows = actions.edges[910]
+                        if at < windows.y[1] then consumeComboCommand(combo, 22) end
+                        if at < windows.pair[1] then consumeComboCommand(combo, 26) end
+                    elseif (ig.clip == ig.mode and actions.isHost() and actions.route("y"))
+                        or (pending and ig.clip == pending.srcMid and ig.actionIndex == pending.srcIdx)
+                    then
+                        consumeComboCommand(combo, 22)
+                    end
+                end
                 local air = st.airResult
                 st.airResult = nil
                 if air and ig.readSource(ig.layerRef) and not ig.hunter:get_Landed() and ig.bank == 20 and ig.category == 2 then
@@ -1059,20 +1114,48 @@ local function hook()
                     markResult:get_field("_CommandResultNormal"):call("off(System.Int32)", 24)
                     note("Second mark reserved B run=" .. meter.id)
                 end
-                -- A staggered Y+B can leave ATTACK_00 on the retail hold.
-                -- That move has a Y branch to 2/18. EX23 has no such branch.
+                -- A staggered Y+B can leave ATTACK_00 on the retail host.
+                -- Dive landings also latch normal Y for 2/7 before EX70 starts.
                 local rise = st.riseResult
                 st.riseResult = nil
+                local queued = ig.pressed or ig.queued
+                if rise and ig.readSource(ig.layerRef) and ig.bank == 20 then
+                    local pending = queued and queued.rule[4] == "landRise" and queued.key == "pair"
+                        and ig.actionIndex == queued.i and ig.clip == queued.src
+                        and ig.frame + 3 >= queued.at and actions.route("pair")
+                    if pending or (ig.clip == ig.mode and actions.isHost()) then
+                        local landing = ig.actionIndex == 51 or ig.actionIndex == 52
+                        local normal, cancel = landing and rise:checkNormalCommand(22), rise:checkCancelCommand(22)
+                        if normal then rise:get_field("_CommandResultNormal"):call("off(System.Int32)", 22) end
+                        if cancel then rise:get_field("_CommandResultCancel"):call("off(System.Int32)", 22) end
+                        if normal or cancel then note("Rise removed ATTACK_00 | " .. ig.describeAction()) end
+                    end
+                end
+                -- The native attack window can open before the wheel. Reserve
+                -- only the conflicting bits until this source yields the action.
+                local boost = st.boostResult
+                st.boostResult = nil
                 if
-                    rise
-                    and rise:checkCancelCommand(22)
+                    boost
+                    and queued
+                    and queued.key == "boost"
                     and ig.readSource(ig.layerRef)
                     and ig.bank == 20
-                    and ig.clip == 923
-                    and actions.isHost()
+                    and ig.category == queued.c
+                    and ig.actionIndex == queued.i
+                    and ig.clip == queued.src
+                    and ig.frame + 3 >= queued.at
+                    and actions.route("boost")
                 then
-                    rise:get_field("_CommandResultCancel"):call("off(System.Int32)", 22)
-                    note("Rise removed ATTACK_00 run=" .. meter.id)
+                    for _, cmd in ipairs(boostConflicts) do
+                        local normal, cancel = boost:checkNormalCommand(cmd), boost:checkCancelCommand(cmd)
+                        if normal then boost:get_field("_CommandResultNormal"):call("off(System.Int32)", cmd) end
+                        if cancel then boost:get_field("_CommandResultCancel"):call("off(System.Int32)", cmd) end
+                        if feedback.observe and (normal or cancel) and not queued.conflict then
+                            queued.conflict = cmd
+                            note(("Boost reserved over cmd=%d F%.2f open=%d"):format(cmd, ig.frame, queued.rule[2]))
+                        end
+                    end
                 end
                 if result then
                     local edge = ig.pressed or ig.queued
@@ -1198,7 +1281,7 @@ local function readHunter()
         return
     end
     if ig.aimEnabled then actions.countAim() end
-    return motion, layer
+    return motion, layer, weapon
 end
 
 local function motionReady(motion)
@@ -1238,7 +1321,7 @@ local function tick()
     local beforeClear = ig.clearedWalk
     ig.clearedWalk = nil
     ig.ready = false
-    local motion, layer = readHunter()
+    local motion, layer, weapon = readHunter()
     if not layer then return end
     if not ig.enabled or reframework:is_drawing_ui() then
         combat.endEvade(true)
@@ -1263,10 +1346,15 @@ local function tick()
     -- can freeze the attack frame while the boost timer keeps running.
     local dt = single(ig.actor:get_Transform():get_DeltaTime() * single(1 / 60))
     local boostAtEntry = combat.updateBoost(dt, ig.area)
+    -- A reaction can interrupt the hunter while the same weapon's powder is live.
+    if ig.dustOwner ~= weapon or ig.weapon ~= ig.boundWeapon then
+        ig.dustOwner = weapon
+        ig.dust, ig.clouds, ig.ignitions = nil, nil, nil
+    end
+    ig.layerRef = layer
     if not motionReady(motion) then return end
     if ig.weapon ~= ig.boundWeapon then
         ig.redWait = nil
-        ig.dust, ig.clouds, ig.ignitions = nil, nil, nil
         ig.boundWeapon = ig.weapon
         ig.diveParry, ig.prevDiveParry = nil, nil
         local ok, available = pcall(actions.detect, ig.weapon)
@@ -1284,7 +1372,6 @@ local function tick()
     end
     combat.refreshKey()
     ig.ready = true
-    ig.layerRef = layer
     actions.update(layer, ig.actor, dt, now, beforeClear, boostAtEntry)
 end
 

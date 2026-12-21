@@ -4,7 +4,7 @@
 -- mode is the active custom move. expect tracks a requested action until the controller confirms it.
 -- pressed is the latest input. queued retains an accepted input until its window opens.
 local ig = {
-    version = "0.5.3",
+    version = "0.5.4",
     actions = {},
     combat = {},
     ui = {},
@@ -522,8 +522,10 @@ local function capture(downMask, raw, command)
     local visible = bits & ~(ig.locked or 0)
     local releaseB = visible == 0 and (ig.buttons & ~(ig.locked or 0)) == mask.B
     local new = bits & ~ig.buttons
-    -- SIDE_2 and Z are dedicated commands even when one mouse button is held.
-    if ig.pcFrame and downMask & pair == pair then new = downMask & all end
+    -- A dedicated chord can start while one of its component keys is held.
+    if ig.pcFrame and downMask & mask.Y ~= 0 and downMask & (mask.B | mask.RT) ~= 0 then
+        new = downMask & all
+    end
     -- A held button can span a hit reaction, menu or device disconnect.
     -- Only the native down edges are meaningful on the first sample back.
     if ig.resume or ig.buttons == -1 then
@@ -725,25 +727,31 @@ local function capture(downMask, raw, command)
     -- A valid chord can finish between the two polls, before on_frame
     -- promotes the first button to the queue.
     if e and (not ig.pressed or key == "boost" or key == "pair" and (ig.pressed.key == "y" or ig.pressed.key == "b")) then
-        -- ONCE waits for release while charge is enabled.
-        -- P18 is a separate AIM + ATTACK_01 trigger.
-        local waitB = ig.mode and key == "b" and e[4] ~= "upper" and ig.hunter:checkWeaponContinueFlag(92)
+        -- P18 uses the B trigger. Track the same press for ONCE if aim changes.
+        local aimTrigger = actions.canUpper(e)
+        local waitB = ig.mode and key == "b" and ig.hunter:checkWeaponContinueFlag(92)
         -- The pad can complete Y+B with RB last. Reuse the two-frame
         -- chord delay only where the higher-priority follow-up is legal.
         local mayBoost = key == "pair" and not ig.pcFrame and ig.category == 2 and actions.route("boost")
-        local mayPair = not waitB
+        local mayPair = (not waitB or aimTrigger)
             and (key == "y" or key == "b")
             and (
                 ig.landFrom
                 or (not ig.mode and (e[4] == "second" or e[4] == "slash"))
                 or ig.mode and actions.edges[ig.mode] and actions.edges[ig.mode].pair
             )
-        if mayBoost or mayPair then
+        if mayBoost or mayPair or e.upper then
             local open = ig.frame + 2
-            if open > e[2] and open < e[3] then e = { e[1], open, e[3], e[4], live = e.live } end
+            if open > (e.upper or e[2]) and open < e[3] then
+                -- A released ONCE can gain P18 while the chord is still forming.
+                local regular = (mayBoost or mayPair) and math.max(open, e[2]) or e[2]
+                e = { e[1], regular, e[3], e[4], live = e.live, upper = e.upper and open }
+            end
         end
         ig.pressed = { key = key, rule = e, src = ig.mode or ig.clip, c = ig.category, i = ig.actionIndex, at = ig.frame }
+        ig.pressed.aimTrigger = aimTrigger
         if waitB then
+            -- P49 precedes P18. The native charge handler must see B through release.
             ig.pressed.waitB = true
             return
         end
@@ -758,9 +766,8 @@ local function capture(downMask, raw, command)
         end
         if key == "boost" and actions.drawing() then ig.pressed.fromDraw = true end
         if e[4] == "side" or e[4] == "slash" or e[4] == "markB" or e[4] == "landSpin" then
-            -- Let the native charge handler see a held B.
-            ig.pressed.markB = os.clock()
-            return
+            ig.pressed.markB = now
+            if not aimTrigger then return end
         end
         if e[4] == "nativeFinish" then
             -- Observe B without suppressing charge, marking, or a later chord.
@@ -775,8 +782,11 @@ local function capture(downMask, raw, command)
         end
     end
 end
--- Read the Beta melee defaults at UpdateHID. Never write keyboard/mouse
--- state. The attack window and button history are shared with the pad.
+-- Retail exposes the selected layout as command -> ACE key pairs. Resolve
+-- both slots when the game replaces its arrays, then sample at UpdateHID.
+local released = 0
+local bindings = { names = { "Unbound" }, labels = {}, icons = {}, pad = {} }
+ig.bindings = bindings
 do
     local keyboard = sdk.find_type_definition("via.hid.Keyboard")
     local keys = sdk.find_type_definition("via.hid.KeyboardDevice")
@@ -785,57 +795,260 @@ do
     local pair = mask.Y | mask.B
     local wheel = pair | mask.RB
     local toggle = mask.L3 | mask.R3
+    local commands = {
+        [12] = mask.Y, [13] = mask.B, [14] = pair, [15] = mask.RT, [16] = mask.RB,
+        [17] = mask.RT | mask.Y, [18] = mask.RT | mask.B, [19] = mask.RT | mask.A,
+        [20] = mask.RT | pair, [23] = mask.X, [24] = mask.A, [35] = mask.LT,
+    }
+    local consume = { 12, 13, 14, 15, 16, 17, 24 }
+    local gamepad = { [0] = "Y", [1] = "B", [2] = "RT", [3] = "RB", [6] = "X", [7] = "A", [18] = "LT" }
+    local padNames = {
+        [0] = "AR_UP", "AR_DOWN", "AR_LEFT", "AR_RIGHT", "R_UP", "R_DOWN", "R_LEFT", "R_RIGHT",
+        "L1", "L2", "L3", "R1", "R2", "R3", "TOUCH", "OPTION", "TOUCH",
+    }
+    -- ACE puts L3 before R1. via.hid puts both stick clicks after R2.
+    local padBits = { [10] = mask.L3, [11] = mask.RB, [12] = mask.RT }
+    local hid = {}
+    -- Translate ace.ACE_MKB_KEY.INDEX to via.hid codes.
+    local function key(name, code)
+        local index = #bindings.names - 1
+        bindings.names[index + 2] = name
+        hid[index] = code
+    end
+    for i, name in ipairs({ "LMB", "RMB", "MMB", "Wheel Up", "Wheel Down", "Mouse 4", "Mouse 5" }) do
+        key(name, 1 << (i - 1))
+    end
+    for i = 0, 25 do key(string.char(65 + i), 65 + i) end
+    for i = 0, 9 do key(tostring(i), 48 + i) end
+    for i = 0, 9 do key("Num " .. i, 96 + i) end
+    for i = 1, 12 do key("F" .. i, 111 + i) end
+    for _, info in ipairs({
+        { "Enter", 13 }, { "Tab", 9 }, { "Space", 32 }, { "Backspace", 8 },
+        { "L Shift", 160 }, { "R Shift", 161 }, { "L Ctrl", 162 }, { "R Ctrl", 163 },
+        { "L Alt", 164 }, { "R Alt", 165 }, { "Up", 38 }, { "Down", 40 },
+        { "Left", 37 }, { "Right", 39 }, { "Esc", 27 }, { "Caps Lock", 20 },
+        { "Scroll Lock", 145 }, { "Pause", 19 }, { "Insert", 45 }, { "Delete", 46 },
+        { "Home", 36 }, { "End", 35 }, { "Page Up", 33 }, { "Page Down", 34 },
+        { "Menu", 93 }, { "Num *", 106 }, { "Num +", 107 }, { "Num -", 109 },
+        { "Num .", 110 }, { "Num /", 111 }, { "Num Enter", 146 }, { ";", 186 },
+        { "=", 187 }, { ",", 188 }, { "-", 189 }, { ".", 190 }, { "/", 191 },
+        { "\x60", 192 }, { "[", 219 }, { "]", 221 }, { "'", 222 },
+    }) do key(info[1], info[2]) end
+
+    local pcArray, padArray, pcMap, padMap
+    local prev, blocked, heldCommands = 0, 0, 0
+    local muted = false
+    function ig.resetKeys()
+        prev, blocked, heldCommands = 0, 0, 0
+        ig.pcFrame = false
+    end
+    local function clearInput()
+        ig.resetKeys()
+        released, ig.resume = 0, true
+        ig.dodgeDown, ig.yAt, ig.bAt = nil, nil, nil
+        mark.down, mark.press, mark.tap = nil, nil, nil
+        ig.stickInput = nil
+        ig.locked, ig.buttons, ig.pressed, ig.clearNext = false, 0, nil, false
+    end
+    ig.clearInput = clearInput
+
+    -- Only PC_BOOST_ACTION and BOOST_ONOFF are missing from retail.
+    -- Keep their values outside the fixed-size game save, including the
+    -- optional weapon-specific layout (WEAPON_START + WP10 = 13).
+    local path = "IGAscendance.json"
+    local defaults = { spiral = 32, spiralAlt = -1, boost = 13, boostAlt = -1 }
+    local slots = { "spiral", "spiralAlt", "boost", "boostAlt" }
+    local function validate(config)
+        local used = {}
+        for _, slot in ipairs(slots) do
+            local index = type(config) == "table" and config[slot]
+            if type(index) ~= "number" or not bindings.names[index + 2] then return "Invalid binding for " .. slot end
+            if index ~= -1 then
+                if used[index] then return bindings.names[index + 2] .. " is already assigned." end
+                used[index] = true
+            end
+        end
+    end
+    local config = json.load_file(path)
+    if config == nil then config = defaults end
+    bindings.defaults = defaults
+    bindings.error = validate(config)
+    if not bindings.error and config.glaive ~= nil then bindings.error = validate(config.glaive) end
+    if not bindings.error then bindings.config = config end
+
+    function bindings.layout(profile)
+        local keys = bindings.config
+        if profile == 13 and keys.glaive then return keys.glaive end
+        return keys
+    end
+
+    function bindings.profiles()
+        local save = sdk.get_managed_singleton("app.SaveDataManager"):get_SystemSaveData()
+        return save:get_SystemCommon():get_KeyConfigKeyboard()
+    end
+    function bindings.invalidate()
+        pcArray, pcMap = nil, nil
+    end
+
+    local function mapPC(array)
+        local labels, reserved, map, patterns = {}, {}, {}, {}
+        local function add(index, id, bits)
+            local name = bindings.names[index + 2]
+            labels[id] = labels[id] and (labels[id] .. " / " .. name) or name
+            if not patterns[id] then patterns[id] = index end
+            if bits then map[#map + 1] = { id = id, bits = bits, code = hid[index], mouse = index < 7 } end
+        end
+        for i = 0, array:get_size() - 1 do
+            local row = array:get_element(i)
+            local id, index = row:get_field("_InputIndex"), row:get_field("_KeyIndex")
+            -- Movement, attacks, evasion and Focus share the melee layout.
+            -- Ranged aim (36) belongs to the gunner layout.
+            local melee = (id >= 0 and id <= 37 and id ~= 36) or id == 48 or id == 60 or id == 69 or id == 70
+            if melee and hid[index] then
+                reserved[index] = true
+                if commands[id] or id == 37 then add(index, id, commands[id]) end
+            end
+        end
+        local conflicts = {}
+        if bindings.config then
+            local profile = bindings.profiles():getSettingIndex()
+            local layout = bindings.layout(profile)
+            for _, slot in ipairs(slots) do
+                local index = layout[slot]
+                if reserved[index] then
+                    conflicts[#conflicts + 1] = bindings.names[index + 2]
+                elseif index ~= -1 then
+                    local spiral = slot == "spiral" or slot == "spiralAlt"
+                    add(index, spiral and "spiral" or "boost", spiral and wheel or toggle)
+                end
+            end
+        end
+        bindings.conflicts = table.concat(conflicts, ", ")
+        note(("Melee keys Y=%s B=%s RT=%s recall=%s spiral=%s boost=%s"):format(
+            labels[12] or "-", labels[13] or "-", labels[15] or "-", labels[18] or "-", labels.spiral or "-", labels.boost or "-"
+        ))
+        bindings.labels, bindings.icons = labels, patterns
+        pcMap, pcArray = map, array
+        clearInput()
+    end
+    function bindings.save(profile, keys)
+        local before = bindings.config
+        if profile == 13 then before = before.glaive end
+        if before == keys then return end
+        local changed = not keys or not before
+        if keys then
+            bindings.error = validate(keys)
+            if bindings.error then
+                note(bindings.error)
+                return
+            end
+        end
+        local nextConfig = {}
+        for _, slot in ipairs(slots) do
+            changed = changed or before[slot] ~= keys[slot]
+            nextConfig[slot] = profile == 13 and bindings.config[slot] or keys[slot]
+        end
+        if not changed then return end
+        if profile == 1 then
+            nextConfig.glaive = bindings.config.glaive
+        elseif keys then
+            nextConfig.glaive = {}
+            for _, slot in ipairs(slots) do nextConfig.glaive[slot] = keys[slot] end
+        end
+        if not json.dump_file(path, nextConfig) then
+            bindings.error = "Could not save reframework/data/" .. path
+            note(bindings.error)
+            return
+        end
+        bindings.config, bindings.error = nextConfig, nil
+        bindings.invalidate()
+    end
+
+    local function mapPad(array)
+        local map, labels = {}, {}
+        for i = 0, array:get_size() - 1 do
+            local row = array:get_element(i)
+            local name, index = gamepad[row:get_field("_InputIndex")], row:get_field("_KeyIndex")
+            if name and padNames[index] then
+                local bit = padBits[index] or (1 << index)
+                map[#map + 1] = { physical = bit, logical = mask[name] }
+                if not labels[name] then labels[name] = padNames[index] end
+            end
+        end
+        bindings.pad, padMap, padArray = labels, map, array
+        note(("Controller Y=%s B=%s RT=%s RB=%s"):format(labels.Y or "-", labels.B or "-", labels.RT or "-", labels.RB or "-"))
+        clearInput()
+    end
+    function bindings.translate(bits, toPhysical)
+        if bits == 0 then return 0 end
+        local result = bits & toggle
+        for _, button in ipairs(padMap) do
+            if toPhysical then
+                if bits & button.logical ~= 0 then result = result | button.physical end
+            elseif bits & button.physical ~= 0 then
+                result = result | button.logical
+            end
+        end
+        return result
+    end
+
     local function readKeys()
         local ks = sdk.get_native_singleton("via.hid.Keyboard")
         local ms = sdk.get_native_singleton("via.hid.Mouse")
         local k = ks and sdk.call_native_func(ks, keyboard, "get_MergedDevice")
         local m = ms and sdk.call_native_func(ms, mouse, "get_MergedDevice")
-        local raw, down = 0, 0
-        local function key(code, bit)
-            if sdk.call_native_func(k, keys, "isDown", code) then
-                raw = raw | bit
-                if sdk.call_native_func(k, keys, "isTrigger", code) then down = down | bit end
+        local held = m and sdk.call_native_func(m, buttonsType, "get_Button") or 0
+        local edge = m and sdk.call_native_func(m, buttonsType, "get_ButtonDown") or 0
+        local raw, down, active = 0, 0, 0
+        for _, bind in ipairs(pcMap) do
+            local pressed, trigger
+            if bind.mouse then
+                pressed, trigger = held & bind.code ~= 0, edge & bind.code ~= 0
+            elseif k then
+                pressed = sdk.call_native_func(k, keys, "isDown", bind.code)
+                trigger = pressed and sdk.call_native_func(k, keys, "isTrigger", bind.code)
             end
-        end
-        if k then
-            key(82, mask.RT) -- R
-            key(32, mask.A) -- Space
-            key(69, mask.X) -- E
-            key(160, mask.RB) -- Left Shift
-        end
-        if m then
-            local held = sdk.call_native_func(m, buttonsType, "get_Button")
-            local edge = sdk.call_native_func(m, buttonsType, "get_ButtonDown")
-            local function click(bit, button)
-                if held & bit ~= 0 then raw = raw | button end
-                if edge & bit ~= 0 then down = down | button end
+            if pressed then
+                raw = raw | bind.bits
+                if type(bind.id) == "number" then active = active | (1 << bind.id) end
             end
-            click(1, mask.Y)
-            click(2, mask.B)
-            click(32, mask.LT) -- SIDE_1, native aim
-            click(64, pair) -- SIDE_2
+            if trigger then down = down | bind.bits end
         end
-        local physical = raw
-        if k then
-            key(90, wheel) -- Z, PC_BOOST_ACTION
-            key(71, toggle) -- G, BOOST_ONOFF
-        end
-        return raw, down, physical
+        return raw, down, active
     end
 
-    local prev, physical, blocked = 0, 0, 0
-    local muted = false
-    function ig.resetKeys()
-        prev, physical, blocked = 0, 0, 0
-        ig.pcFrame = false
+    local function refreshPC(manager)
+        local pc = manager:get_PcPlayerInput():get_field("_GameKeyInfoMKBArray")
+        if pc ~= pcArray then
+            if pc then
+                mapPC(pc)
+            else
+                pcArray, pcMap, bindings.labels, bindings.icons, bindings.conflicts = nil, nil, {}, {}, nil
+                clearInput()
+            end
+        end
     end
-    function ig.sampleKeys(pad, connected)
-        if pad ~= 0 then
+
+    function bindings.refreshPad(manager)
+        local pad = manager:get_PlayerInput():get_field("_GameKeyInfoArray")
+        if pad ~= padArray then
+            if pad then
+                mapPad(pad)
+            else
+                padArray, padMap, bindings.pad = nil, nil, {}
+                clearInput()
+            end
+        end
+    end
+
+    function ig.sampleKeys(manager, pad, connected)
+        refreshPC(manager)
+        if pad ~= 0 or not pcMap then
             ig.resetKeys()
-            ig.mouseLabels = false
+            if pad ~= 0 then ig.mouseLabels = false end
             return
         end
-        local raw, down, buttonsNow = readKeys()
+        local raw, down, active = readKeys()
         ig.pcFrame = raw ~= 0 or prev ~= 0 or not connected
         if not ig.pcFrame then
             muted = false
@@ -844,7 +1057,7 @@ do
         if
             (raw | prev) ~= 0
             and (
-                not sdk.get_managed_singleton("app.GameInputManager"):isActiveKeyboardInput()
+                not manager:isActiveKeyboardInput()
                 or sdk.get_managed_singleton("app.GUIManager"):get_IsHighHudInput()
                 or ig.hunter:checkHunterContinueFlag(92)
             )
@@ -854,55 +1067,48 @@ do
         if muted then
             -- Holding Focus alone must not block the next attack after input resumes.
             muted = (raw & ~mask.LT) ~= 0
-            prev, physical, blocked = raw, 0, 0
-            ig.resume = true
-            ig.dodgeDown, ig.yAt, ig.bAt = nil, nil, nil
-            mark.down, mark.press, mark.tap = nil, nil, nil
-            ig.locked, ig.buttons, ig.pressed, ig.clearNext = false, 0, nil, false
+            clearInput()
+            ig.pcFrame, prev = true, raw
             return
         end
         if raw ~= 0 then ig.mouseLabels = true end
         ig.inputSource = "KBM"
-        local up = (ig.locked or 0) & ~raw
         capture(down, raw, false)
-        blocked = ((ig.locked or 0) & buttonsNow) | (up & physical)
-        prev, physical = raw, buttonsNow
+        -- Suppress only the command that supplied the accepted chord, including
+        -- its release. Recall, vault and RT+Y+B always stay with the game.
+        local accepted = 0
+        if ig.locked then
+            for _, id in ipairs(consume) do
+                if ig.locked & commands[id] == commands[id] then accepted = accepted | (active & (1 << id)) end
+            end
+        end
+        blocked = accepted | (heldCommands & ~active)
+        prev, heldCommands = raw, accepted
     end
 
-    -- Only consume the local hunter's accepted PC actions. Leave camera,
-    -- movement, aim, inventory, UI and unrelated native commands untouched.
     function ig.filterKeys(op)
         if blocked == 0 then return end
         local pc = op:get_CommandController():get_VirtualInputPc()
-        if blocked & mask.Y ~= 0 then pc:clearKey(12) end
-        if blocked & mask.B ~= 0 then pc:clearKey(13) end
-        if blocked & pair == pair then pc:clearKey(14) end
-        if blocked & mask.RT ~= 0 then pc:clearKey(15) end
-        if blocked & mask.RB ~= 0 then pc:clearKey(16) end
-        if blocked & mask.A ~= 0 then pc:clearKey(24) end
+        for _, id in ipairs(consume) do
+            if blocked & (1 << id) ~= 0 then pc:clearKey(id) end
+        end
     end
 
-    -- Keep device API failures local, as with the HUD and vibration callbacks.
+    -- A keyboard device API failure must not take the controller offline.
     function ig.pcInput(fn, ...)
         if ig.keyError then return end
         local ok, err = pcall(fn, ...)
         if not ok then
             ig.keyError = tostring(err)
-            ig.resetKeys()
+            clearInput()
             note("Keyboard input disabled " .. ig.keyError)
         end
     end
 end
 
-local released = 0
-
 local function sample(command, op)
     if not ig.ready or not ig.enabled or reframework:is_drawing_ui() then
-        ig.resetKeys()
-        ig.resume = true
-        ig.dodgeDown, ig.yAt, ig.bAt = nil, nil, nil
-        mark.down, mark.press, mark.tap = nil, nil, nil
-        ig.locked, ig.buttons, ig.pressed, ig.clearNext = false, 0, nil, false
+        ig.clearInput()
         return
     end
     local sys = sdk.get_native_singleton("via.hid.GamePad")
@@ -914,7 +1120,9 @@ local function sample(command, op)
             return
         end
     else
-        ig.pcInput(ig.sampleKeys, raw, dev ~= nil)
+        local manager = sdk.get_managed_singleton("app.GameInputManager")
+        bindings.refreshPad(manager)
+        ig.pcInput(ig.sampleKeys, manager, raw, dev ~= nil)
         if ig.pcFrame then return end
     end
     if not dev then
@@ -926,15 +1134,19 @@ local function sample(command, op)
         end
         return
     end
+    if not next(bindings.pad) then return end
     local downMask = read(dev, "ButtonDown")
+    local logical = bindings.translate(raw, false)
     -- The release still belongs to the previous capture, including when
     -- updateCommand reads a fresh copy of the device in this HID update.
-    released = released | ((ig.locked or 0) & ~raw)
-    capture(downMask, raw, command)
+    released = released | ((ig.locked or 0) & ~logical)
+    capture(bindings.translate(downMask, false), logical, command)
     if not ig.locked and released == 0 then return end
+    local locked = bindings.translate(ig.locked or 0, true)
+    local up = bindings.translate(released, true)
     local values = { raw, downMask, read(dev, "ButtonUp"), read(dev, "ButtonRepeat") }
     for i, k in ipairs({ "Button", "ButtonDown", "ButtonUp", "ButtonRepeat" }) do
-        local block = (ig.locked or 0) | (k == "ButtonUp" and released or 0)
+        local block = locked | (k == "ButtonUp" and up or 0)
         local v = values[i] & ~block
         if v ~= values[i] then dev:call("set_" .. k, v) end
     end
@@ -1123,7 +1335,8 @@ local function hook()
                     local pending = queued and queued.rule[4] == "landRise" and queued.key == "pair"
                         and ig.actionIndex == queued.i and ig.clip == queued.src
                         and ig.frame + 3 >= queued.at and actions.route("pair")
-                    if pending or (ig.clip == ig.mode and actions.isHost()) then
+                    local linked = ig.mode == 970 and ig.clip == 923
+                    if pending or ((ig.clip == ig.mode or linked) and actions.isHost()) then
                         local landing = ig.actionIndex == 51 or ig.actionIndex == 52
                         local normal, cancel = landing and rise:checkNormalCommand(22), rise:checkCancelCommand(22)
                         if normal then rise:get_field("_CommandResultNormal"):call("off(System.Int32)", 22) end
@@ -1403,7 +1616,7 @@ combat.bindDust()
 ui.bindCamera()
 actions.bindLanding()
 combat.bindEvade()
-combat.bindInsectLight()
+combat.bindEffects()
 combat.bindKinsect()
 actions.bindLaunch()
 ui.bindGuides()
@@ -1416,7 +1629,7 @@ re.on_frame(function()
     guarded(tick)
     combat.dustTick()
     guarded(combat.flightTick)
-    guarded(combat.checkInsectLight)
+    guarded(combat.updateEffects)
     if ig.area == "training" then ui.pollPanel() end
     local gate = ig.ready and ("armed " .. ig.area) or ig.status
     if gate ~= lastGate then

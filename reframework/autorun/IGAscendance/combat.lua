@@ -11,7 +11,14 @@ return function(ig)
         ig.boost, ig.cool = gain.limit, 1.25
     end
 
-    function combat.boosting() return ig.boost > 0 or (ig.mode == 920 and actions.liveFrame() ~= nil) or actions.keepsPierce() end
+    -- MotionConnect can switch layer 0 before the next frame callback adopts the target.
+    local function linkedSpin()
+        return ig.spinIntro and ig.spinIntro.clip and ig.layerRef:get_MotionBankID() == 20 and ig.layerRef:get_MotionID() == 920
+    end
+
+    function combat.boosting()
+        return ig.boost > 0 or (ig.mode == 920 and actions.liveFrame() ~= nil) or linkedSpin() or actions.keepsPierce()
+    end
     -- HunterBasic02 sets BoostTimerDecreaseRate to zero on these bank 20 clips.
     local pausedBoost = { [461] = 130, [468] = 91, [660] = 175, [663] = 52 }
 
@@ -83,8 +90,8 @@ return function(ig)
     end
     -- 2/66 reserves red once on entry. Only the local handler's native extract
     -- updates count, including skill scaling and pauses between motion clips.
+    local redDuration = 20.0
     function combat.bindExtracts()
-        local seconds = 20.0
         local setter
         local function value(timer) return timer:get_field("_Value") end
         local function set(timer, v) setter:call(timer, v, false) end
@@ -106,17 +113,17 @@ return function(ig)
             local rv, wv, ov, tv = value(r), value(w), value(o), value(t)
             if rv <= 0 then return end
             local full = wv > 0 and ov > 0
-            local wait = { red = r, white = w, orange = o, clock = full and t or r, remaining = seconds }
-            set(r, seconds)
+            local wait = { red = r, white = w, orange = o, clock = full and t or r, remaining = redDuration }
+            set(r, redDuration)
             if full then
-                local carry = math.max(seconds, tv)
+                local carry = math.max(redDuration, tv)
                 set(o, carry)
                 set(w, carry)
-                set(t, seconds)
+                set(t, redDuration)
                 wait.carry = carry
             else
-                if ov > 0 and ov < seconds then set(o, seconds) end
-                if wv > 0 and wv < seconds then set(w, seconds) end
+                if ov > 0 and ov < redDuration then set(o, redDuration) end
+                if wv > 0 and wv < redDuration then set(w, redDuration) end
             end
             ig.redWait = wait
             note("Red reserve start EX" .. (ig.mode - 900) .. " full=" .. tostring(full))
@@ -156,12 +163,13 @@ return function(ig)
             local wait = ig.redWait
             wait.remaining = wait.remaining - (v - value(wait.clock))
             if wait.remaining > 0 then return end
+            wait.spent = true
             ig.redWait = nil
             -- Retail clears all colors on triple expiry. The source instead
             -- spends red and charges white and orange against the frozen time.
             if wait.carry then set(wait.red, 0.0) end
             for _, timer in ipairs({ wait.orange, wait.white }) do
-                set(timer, math.max(0.0, (wait.carry or value(timer)) - seconds))
+                set(timer, math.max(0.0, (wait.carry or value(timer)) - redDuration))
             end
             note("Red reserve spent white=" .. value(wait.white) .. " orange=" .. value(wait.orange))
         end
@@ -209,6 +217,14 @@ return function(ig)
             function combat.reserveRed() guard(reserve) end
         end)
     end
+    -- MotionConnect can enter EX23 before on_frame adopts it. Both contact
+    -- callbacks need the live clip while the charge and result still belong to EX70.
+    local function contactFrame()
+        if ig.mode == 970 and ig.layerRef:get_MotionBankID() == 20 and ig.layerRef:get_MotionID() == 923 then
+            return ig.layerRef:get_Frame(), 923
+        end
+        return actions.liveFrame(), ig.mode
+    end
     -- Observe the actual melee result. Do not award a parry just for entering a window.
     local function observeParryEvent(name, arity)
         local td = sdk.find_type_definition("app.cHunterWeaponHandlingBase")
@@ -232,7 +248,7 @@ return function(ig)
                 local state = sdk.to_int64(args[3]) & 0xffffffff
                 local id = ig.hunter:get_BaseActionController():get_CurrentActionID()
                 local index = id and sdk.get_native_field(id, AT, "_Category") == 2 and sdk.get_native_field(id, AT, "_Index")
-                local at = actions.liveFrame()
+                local at, clip = contactFrame()
                 if index == 50 or not at then
                     local fall = ig.spinFall
                     local layer = ig.layerRef
@@ -250,7 +266,7 @@ return function(ig)
                     end
                     return
                 end
-                if ig.mode == 970 or ig.mode == 923 or ig.mode == 924 then
+                if clip == 970 or clip == 923 or clip == 924 then
                     if index ~= ig.hostIndex then return end
                     r.riseResult = state
                 end
@@ -263,7 +279,7 @@ return function(ig)
                     r.wait = string.format(
                         " waitRun=%d waitEX=%d waitF=%.2f waitTag=%s",
                         r.id,
-                        ig.mode - 900,
+                        clip - 900,
                         at,
                         tostring(other and other:get_TagValue())
                     )
@@ -275,7 +291,7 @@ return function(ig)
                     string.format(
                         "Parry event run=%d ex=%d F%.2f event=%s state=%s%s",
                         r.id,
-                        ig.mode - 900,
+                        clip - 900,
                         at,
                         name,
                         ig.parryNames[state],
@@ -562,7 +578,6 @@ return function(ig)
     -- Retail adjusts 7/8/9, 10 and 11 but has no case for GeneralValue1=12.
     -- Work only on a new, unchanged attack parameter of this local contact.
     local function applyRiseRate(info)
-        local at = actions.liveFrame()
         if info:getActualAttackOwner() ~= ig.actor then return end
         local a = info:get_AttackData()
         if
@@ -597,10 +612,11 @@ return function(ig)
             a:set_field("_Attack", single(a:get_field("_Attack") * second / (steps == 1 and first or 1)))
             return
         end
+        local at, clip = contactFrame()
         if not at or not ig.run.riseLevel then return end
         local raw = a:get_OriginalAttack()
         -- EX24 includes overlapping tracks. They all use the same rate.
-        for _, w in ipairs(ig.windows[ig.mode]) do
+        for _, w in ipairs(ig.windows[clip]) do
             if raw == w[4] and at >= w[1] and at < w[2] + 1 then
                 local current = a:get_field("_Attack")
                 if current ~= raw then
@@ -802,7 +818,7 @@ return function(ig)
         -- All 154 weapon entries use 0.1. The adjacent 0.2 field is BoostAddDamageRate.
         local rate = 0.1
         local weak = parts or scar
-        local boosted = ig.boost > 0 or ig.mode == 920 or actions.keepsPierce()
+        local boosted = ig.mode == 920 or combat.boosting()
         local value = (raw + fixed) * rate * 0.4 * (weak and 1.0 or 0.5) * (boosted and 0.2 or 1.0)
         local old = ig.gauge
         ig.gauge = math.min(600, ig.gauge + value)
@@ -2193,26 +2209,38 @@ return function(ig)
 
     -- The source renews a loop on each update. Retail creates a new container
     -- for every request, so keep one handle per flight and finish only that handle.
-    function combat.bindInsectLight()
+    function combat.bindEffects()
         local managerType = assert(sdk.typeof("via.effect.script.ObjectEffectManager2"))
+        local function request(owner, group, id)
+            assert(re.on_script_reset, "Loop effects require a script reset callback")
+            local manager = owner:get_GameObject():getComponent(managerType)
+            assert(manager:hasStandardDataElement(group, id, -1), "Missing IGGallery effect")
+            return assert(manager:call("requestEffectFromFsm(System.UInt32, System.UInt32, System.Int32)", group, id, -1))
+        end
+        local function play(owner, group, id)
+            local ok, effect = pcall(request, owner, group, id)
+            if ok then return effect end
+            note(("Effect %d/%d unavailable %s"):format(group, id, tostring(effect)))
+        end
+        local function stop(effect)
+            if not effect then return end
+            local ok, err = pcall(effect.finishAll, effect)
+            if not ok then note("Effect finish failed " .. tostring(err)) end
+        end
+
         local flight, handle
         local function finish()
-            if not handle then return end
-            handle:finishAll()
-            if feedback.observe then note("Kinsect light finish run=" .. flight.run) end
+            stop(handle)
+            if handle and feedback.observe then note("Kinsect light finish run=" .. flight.run) end
             flight, handle = nil, nil
         end
         function combat.insectLight(r)
             if flight == r then return end
             finish()
-            assert(re.on_script_reset, "Kinsect light requires a script reset callback")
-            local manager = assert(r.bug:get_GameObject():getComponent(managerType), "Missing kinsect effect manager")
-            assert(manager:hasStandardDataElement(10, 1, -1), "Missing kinsect light 10/1")
-            handle = assert(
-                manager:call("requestEffectFromFsm(System.UInt32, System.UInt32, System.Int32)", 10, 1, -1),
-                "Kinsect light request failed"
-            )
             flight = r
+            handle = play(r.bug, 10, 1)
+            if not handle then return end
+            ui.playEffectSound(3768910015)
             if feedback.observe then note("Kinsect light start run=" .. r.run .. " effect=10/1") end
         end
         function combat.checkInsectLight()
@@ -2226,10 +2254,46 @@ return function(ig)
             end
             finish()
         end
+        -- The weapon owns 550. Its loop and end burst use separate groups.
+        -- A red pickup or a weapon change cancels the loop without spending red.
+        local reserve, weapon, glow, remaining
+        function combat.updateEffects()
+            combat.checkInsectLight()
+            local active = ig.ready and ig.enabled
+            local wait = active and ig.redWait
+            if reserve and (wait ~= reserve or weapon ~= ig.dustOwner) then
+                stop(glow)
+                if active and reserve.spent and weapon == ig.dustOwner and play(weapon, 90, 13) then
+                    ui.playEffectSound(3379961174)
+                end
+                reserve, weapon, glow, remaining = nil, nil, nil, nil
+            end
+            if not wait then return end
+            if not reserve then
+                reserve, weapon = wait, ig.dustOwner
+                glow = play(weapon, 90, 12)
+                if glow and feedback.observe then ui.feedbackLog("red_effect 90/12") end
+            end
+            if glow and remaining ~= wait.remaining then
+                remaining = wait.remaining
+                -- The HUD shows time left. ExtractAmount tracks the fraction spent.
+                local ok, err = pcall(
+                    glow.call, glow, "setExternParameter(System.String, System.Single)",
+                    "ExtractAmount", single(1.0 - remaining / redDuration)
+                )
+                if not ok then
+                    stop(glow)
+                    glow = nil
+                    note("ExtractAmount unavailable " .. tostring(err))
+                end
+            end
+        end
         if re.on_script_reset then
             re.on_script_reset(function()
                 combat.endEvade(true)
                 finish()
+                stop(glow)
+                reserve, weapon, glow, remaining = nil, nil, nil, nil
             end)
         end
     end
@@ -2450,7 +2514,7 @@ return function(ig)
                 or not ig.ready
                 or not ig.enabled
                 or not pierce.enabled
-                or (ig.boost <= 0 and not (ig.mode == 920 and actions.liveFrame()) and not actions.keepsPierce())
+                or not combat.boosting()
             then
                 return
             end
@@ -2994,10 +3058,10 @@ return function(ig)
             if not clip then
                 if ig.layerRef:get_MotionBankID() ~= 20 then return end
                 clip = ig.layerRef:get_MotionID()
-                if clip == ig.mode then level = ig.run.riseLevel end
+                if clip == ig.mode or (clip == 923 and ig.mode == 970) then level = ig.run.riseLevel end
             end
             if not boostedClip[clip] then return end
-            if ig.boost > 0 or (ig.mode == 920 and actions.liveFrame()) then
+            if ig.boost > 0 or (clip == 920 and (ig.mode == 920 or (ig.spinIntro and ig.spinIntro.clip))) then
                 for _, id in ipairs(boostIDs) do
                     ig.hunter:addMotionSequenceFilter(id, false, 0)
                 end

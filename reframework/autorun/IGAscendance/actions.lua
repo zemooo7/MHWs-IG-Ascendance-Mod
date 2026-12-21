@@ -70,6 +70,7 @@ return function(ig)
         [22267] = { 128, 160, 286, 908 }, -- 2/22 @ 20/267
         [23460] = { 110, 140, 156, 908 }, -- 2/23 @ 20/460
         [24461] = { 50, 92, 130, 908 }, -- 2/24 @ 20/461
+        [27462] = { 10, 30, 95, 908, transition = true }, -- cAimAttackHitToRun uses PreAll / All
         [31254] = { 42, 63, 97, 908 }, -- 2/31 @ 20/254
         [37199] = { 1, 10, 100, 908 }, -- 2/37 @ 20/199
         [37200] = { 0, 10, 124, 908 },
@@ -85,6 +86,8 @@ return function(ig)
         [46183] = { 0, 15, 30, 908 }, -- 2/46 @ 20/183
         [46354] = { 30, 64, 150, 908 }, -- 2/46 @ 20/354
         [54243] = { 50, 70, 140, 908 }, -- 2/54 @ 20/243
+        [55064] = { 0, 20, 61, 908, transition = true }, -- cDodgeToMove
+        [56065] = { 0, 30, 69, 908, transition = true }, -- cDodgeTurn180ToMove
     }
     -- 2/17 and 2/18 share cBatonMoveAttack. Its neutral clip matches 2/0.
     -- 2/19 and 2/20 share cBatonMoveAttack2.
@@ -243,6 +246,7 @@ return function(ig)
     -- P18 uses the game's AIM command, not a physical LT requirement for boost.
     -- Read sustained aim from the active hunter, including toggle aim.
     function actions.aiming() return ig.hunter:get_HunterContext():get_IsAim() == true end
+    function actions.canUpper(edge) return edge.upper and ig.triple and actions.aiming() end
     -- cWp10MoveSlashDirJudge uses the command result at execution, not the
     -- starting stick vector. Retail judgeDir2Attack switches reference in aim.
     ig.comboCancel = assert(sdk.find_type_definition("app.motion_track.Wp10Cancel"):get_field("CancelIndex_Attack01Combo"))
@@ -574,7 +578,7 @@ return function(ig)
         return ig.weapon:get_field("ChargeAttackLv") > 0 and 2 or 1
     end
 
-    function actions.play(layer, n, entryEdge)
+    function actions.play(layer, n, entryEdge, guideCharge)
         -- A requested native intro can occupy a frame between the two EX clips.
         -- A borrowed intro alone is not evidence that we branched from that clip.
         local source, at = ig.mode, ig.frame
@@ -589,28 +593,34 @@ return function(ig)
         end
         local secondMark = n == 931 and source ~= 971 and source ~= 972
         local newHost = ig.expect ~= nil or entryEdge ~= nil
-        -- Retail has already entered 254. Resolve the link against the actual
-        -- source saved with the RT request, including its unrounded frame.
-        local linked, connect
-        local continuing = n == 931 and (source == 971 or source == 972)
-        if n == 931 and not continuing then
+        -- Resolve from the live landing or the exact source saved before RT entered 254.
+        local linked, connect, destination
+        local landing = n == 923 and not ig.mode and (ig.clip == 352 or ig.clip == 358)
+        local continuing = (n == 931 and (source == 971 or source == 972))
+            or (n == 923 and source == 970)
+            or (n == 920 and ig.clip == 920 and ig.spinIntro and ig.spinIntro.clip ~= nil)
+        if secondMark or landing then
             if not ig.mode and not entryEdge and not ig.expect then source = ig.clip end
             local support = ig.hunter:get_field("_HunterMotionSupporter")
-            local link = support:findMotionConnectLinkElement(20 * 4096 + 931, 20 * 4096 + source, at + 0.0)
+            destination = 20 * 4096 + n
+            local link = support:findMotionConnectLinkElement(destination, 20 * 4096 + source, at + 0.0)
             if link then
                 local list = link:get_field("_LinkMotionList")
                 if list:get_Count() > 0 then
                     n = list:get_Item(0):get_field("_MotionID")
-                    assert(n == 971 or n == 972, "Unexpected EX31 link")
+                    assert((landing and n == 970) or (secondMark and (n == 971 or n == 972)), "Unexpected IG link")
                     linked, connect = link, support:get__MotionConnectSupporter()
                 end
             end
+            assert(not landing or linked, "Missing EX23 landing link in IGGallery.pak")
         end
         local r = blend(n, source, at)
         if entryEdge and entryEdge.start then r = { entryEdge.start, r[2], r[3], r[4] } end
         local wait, level, result
+        local guideBoost = ig.boost > 0
         if (ig.mode == 970 and n == 923) or (ig.mode == 923 and n == 924) then
             wait, level, result = ig.run.wait, ig.run.riseLevel, ig.run.riseResult
+            guideCharge, guideBoost = ig.run.guideCharge, ig.run.guideBoost
         elseif ig.riseRates and (n == 970 or n == 923) then
             local read, value = pcall(riseLevel)
             if read then
@@ -623,8 +633,8 @@ return function(ig)
         ig.settingClip, ig.settingLevel = n, level
         local ok, fade = true, r[2]
         if linked then
-            connect:startLinkedMotion(20 * 4096 + 931, 0, linked)
-            note(("Native EX31 link source=%d F%.3f lead=%d"):format(source, at, n))
+            connect:startLinkedMotion(destination, 0, linked)
+            note(("Native EX%d link source=%d F%.3f lead=%d"):format(destination % 4096 - 900, source, at, n))
         elseif not continuing then
             ok, fade = actions.changeMotion(layer, n, r)
         end
@@ -654,6 +664,8 @@ return function(ig)
             wait = wait,
             riseLevel = level,
             riseResult = result,
+            guideCharge = guideCharge,
+            guideBoost = guideBoost,
         }
         if ig.capable then
             local read, state = pcall(function() return ig.weapon:get_ParryState() end)
@@ -763,7 +775,7 @@ return function(ig)
             and ig.frame >= 0
             and ig.frame < 8
         then
-            actions.play(layer, n)
+            actions.play(layer, n, nil, ig.expect.charged)
             return
         end
         if not actions.waitingForIntro() then
@@ -935,7 +947,7 @@ return function(ig)
         [956] = {
             boost = { 112, 144, 271, 908 },
             pair = { 80, 128, 271, "rise" },
-            b = { 112, 135, 271, "slash" },
+            b = { 112, 135, 271, "slash", upper = 134 },
             y = {
                 112,
                 140,
@@ -959,7 +971,6 @@ return function(ig)
         [933] = 118,
         [934] = 118,
         [924] = 60,
-        [970] = 44,
     }
     -- cBatonSpinSlashSuperSecond has five pairs. Angles are relative to the hunter.
     actions.spinAir = { [941] = 84, [944] = 84, [947] = 84, [950] = 81, [953] = 81 }
@@ -1414,9 +1425,6 @@ return function(ig)
                     if key == "b" then return { pre, 60, 67, ig.boost > 0 and "spin" or "slash" } end
                 end
             end
-            if ig.mode == 956 and key == "b" and ig.frame >= 112 and ig.frame < 271 and ig.triple and actions.aiming() then
-                return { 112, 134, 271, "upper" }
-            end
             local edge = actions.edges[ig.mode] and actions.edges[ig.mode][key]
             if not edge or not actions.windowOpen(edge, ig.frame) then return end
             if edge[4] == 956 then return chooseHold(edge) end
@@ -1431,8 +1439,8 @@ return function(ig)
             end
             if key == "y" then return { 0, 12, 30, rise and "third" or "second" } end
             if key == "b" then
-                if rise and ig.triple and actions.aiming() then return { 0, 15, 30, "upper" } end
-                return { 0, 15, 30, rise and "landSpin" or "side" }
+                if rise then return { 0, 15, 30, "landSpin", upper = 15 } end
+                return { 0, 15, 30, "side" }
             end
             if rise and key == "pair" then return end
         end
@@ -1540,6 +1548,20 @@ return function(ig)
         then
             ig.prevIdx = nil
         end
+        if ig.spinIntro and ig.spinIntro.clip and ig.bank == 20 and ig.category == 2 and ig.actionIndex == 11 then
+            if ig.clip == ig.spinIntro.clip then
+                ig.spinIntro.frame = ig.frame
+                return false
+            end
+            if ig.clip == 920 then
+                -- The linked clip is already live. Process this frame so the next
+                -- input sample can release a charge held through the transition.
+                actions.play(l, 920)
+                return false
+            end
+            ig.spinIntro = nil
+            return false
+        end
         if ig.expect or not ig.triple or ig.bank ~= 20 or ig.category ~= 2 or ig.actionIndex ~= 11 then
             ig.spinIntro = nil
             return false
@@ -1566,15 +1588,6 @@ return function(ig)
             return false
         end
         if ig.clip == 260 then
-            if ig.spinIntro and oldIdx == 11 and oldClip == ig.spinIntro.clip then
-                local start = blend(920, oldClip, ig.spinIntro.frame)[1]
-                if ig.frame >= start - 2 and ig.frame < math.min(start + 6, 28) then
-                    -- Preserve an already committed spin when the timer runs out in its intro.
-                    note("EX20 intro " .. oldClip .. " | " .. ig.status)
-                    actions.play(l, 920)
-                    return true
-                end
-            end
             ig.spinIntro = nil
             if (src == 260 or src == 317) and boostAtEntry and ig.frame >= 0 and ig.frame < 7 then
                 note("EX20 direct from 2/" .. oldIdx .. "@20/" .. oldClip .. " | " .. ig.status)
@@ -1582,19 +1595,18 @@ return function(ig)
                 return true
             end
         elseif ig.clip == 316 or ig.clip == 317 then
-            if src == ig.clip and boostAtEntry and ig.frame >= 0 and ig.frame < 7 then
+            ig.spinIntro = nil
+            if src ~= ig.clip or not boostAtEntry then return false end
+            -- 260 and 920 have identical single-step links, including expiry.
+            -- Keep the live step and let updateLinkedMotion start 920 at its own frame.
+            local connect = ig.hunter:get_field("_HunterMotionSupporter"):get__MotionConnectSupporter()
+            local work = connect:get_field("_LayerCoordinator"):call("get_Item(System.Int32)", 0):get_LinkCtrlWork()
+            if work:get_field("_TargetMotionSetID") == 20 * 4096 + 260
+                and work:get_field("_FromMotionSetID") == 20 * 4096 + oldClip
+                and work:get_field("_LinkElement") then
+                work:set_field("_TargetMotionSetID", 20 * 4096 + 920)
                 ig.spinIntro = { clip = ig.clip, frame = ig.frame }
-            elseif ig.spinIntro and ig.spinIntro.clip == ig.clip and ig.frame <= 32 then
-                ig.spinIntro.frame = ig.frame
-                -- 317 ends at F18. Retail 260 enters at F22 with a live hit
-                -- already queued, before the next frame callback can replace it.
-                if ig.clip == 317 and ig.frame >= 17 and ig.frame <= 18 then
-                    note("EX20 intro 317 before native hit | " .. ig.status)
-                    actions.play(l, 920)
-                    return true
-                end
-            else
-                ig.spinIntro = nil
+                note(("Native EX20 link source=%d lead=%d"):format(oldClip, ig.clip))
             end
         else
             ig.spinIntro = nil
@@ -1764,6 +1776,29 @@ return function(ig)
     -- F65 can arrive before the live cancel bit, even on the first press.
     local function canBufferAim(s)
         return s.aim and not s.loop and ig.hunter:checkPreCancelMotion(airAttack:get_data(nil))
+    end
+
+    -- Read the same cancel slots as airInput without consuming any commands.
+    function actions.airGuide()
+        local s = ig.spinFall or ig.airAim or (actions.flying(ig.mode) and ig.run)
+        if not s or ig.hunter:get_Landed() then return end
+        local rise = ig.mode == 924
+        if not (s.aim or ig.spinFall or s.lift or rise) then return end
+        local frame = ig.frame
+        local loop = ig.spinFall or s.loop
+        local open = permits("y", s)
+        local pre = not open and ig.hunter:checkPreCancelMotion(airAttack:get_data(nil))
+        local buffer = s.aim and not loop and (frame < 65 or pre)
+        local attack = buffer or open
+        local evade = buffer or permits("evade", s)
+        if not (s.aim or loop) then
+            if not rise and frame < 20 then return end
+            attack = frame < (rise and 26 or 35) or attack
+            evade = frame < (rise and 8 or 35) or evade
+        end
+        local dive = attack and ig.red and ig.clip ~= 468 and (s.aim or loop or frame >= 20)
+        -- RT accepts a pre-input. The shot and focus strike require the live slot.
+        return attack, evade and enoughStamina(), dive, mark.enabled and (open or pre), open
     end
 
     -- P23, P28, P30, P24. In 467, FINAL_ATTACK and CHARGE have exactly
@@ -2415,6 +2450,13 @@ return function(ig)
                 actions.play(l, n)
                 return
             end
+            if ig.expect.transition then
+                if not actions.waitingForIntro() then
+                    ig.reset()
+                    note("Boost transition interrupted | " .. ig.status)
+                end
+                return
+            end
             -- Run, dash and their stop clips can exchange places between
             -- input and confirmation. A different action still interrupts.
             local source = ig.expect.srcCat == 0 and actions.sheathed()
@@ -2607,7 +2649,7 @@ return function(ig)
             clipEnding = ig.frame >= 44
         elseif actions.isHold(ig.mode) then
             clipEnding = ig.hunter:get_field("_HunterMotionSupporter"):isMotionEnd(0)
-        elseif ig.mode ~= 923 and ig.mode ~= 971 and ig.mode ~= 972 and not ig.leadHosts[ig.mode] then
+        elseif ig.mode ~= 923 and ig.mode ~= 970 and ig.mode ~= 971 and ig.mode ~= 972 and not ig.leadHosts[ig.mode] then
             clipEnding = ig.frame >= actions.ends[ig.mode]
         end
         ui.updateFeedback()
@@ -2635,7 +2677,7 @@ return function(ig)
             end
             note("Slash dir=" .. dir .. " target=" .. target .. " | " .. ig.status)
         end
-        local charged = ig.queued.charge
+        local charged, transition = ig.queued.charge, ig.queued.rule.transition
         ig.queued = nil
         if target == "pierce" then
             local selected, why = actions.pierceChoice()
@@ -2644,10 +2686,8 @@ return function(ig)
             else
                 note("Pierce cancelled " .. tostring(why))
             end
-        elseif target == "landRise" then
-            actions.play(l, 970)
-        elseif target == "rise" then
-            actions.play(l, 923)
+        elseif target == "landRise" or target == "rise" then
+            actions.play(l, 923, nil, charged)
         elseif target == "first" then
             -- P20 tests WALK at execution. Early boost holds go straight to P3.
             local walk = ig.mode == 920
@@ -2679,11 +2719,7 @@ return function(ig)
                 actions.requestNative(l, 2, 4)
             end
         elseif target == "upper" then
-            if ig.triple and actions.aiming() then
-                actions.requestNative(l, 2, 12)
-            else
-                note("Upper cancelled | " .. ig.status)
-            end
+            actions.requestNative(l, 2, 12)
         elseif target == "finish" then
             -- EX20 ends at P44. Only EX31 can continue into P16 here.
             if ig.triple then spinFinish(l, obj) end
@@ -2708,6 +2744,7 @@ return function(ig)
             actions.play(l, target)
         elseif not ig.mode then
             actions.requestNative(l, 2, 0, target)
+            if ig.expect then ig.expect.transition = transition end
         else
             actions.play(l, target)
         end
@@ -2747,9 +2784,14 @@ return function(ig)
             )
         local canDraw = actions.drawing() and ig.queued.key == "boost" and ig.bank == 20 and (ig.clip == 0 or ig.frame >= 56)
         local held = ig.buttons & ~(ig.locked or 0)
+        -- When P18 masks B, ONCE still needs the actual release.
+        if ig.queued.aimTrigger then held = held | (ig.buttons & mask.B) end
+        local upper = actions.canUpper(e)
         if (ig.queued.markB or ig.queued.waitB) and not ig.queued.released then
-            if held ~= 0 and held ~= mask.B or (ig.queued.markB and now - ig.queued.markB > 0.2) then
+            if held ~= 0 and held ~= mask.B then
                 target = nil
+            elseif ig.queued.markB and now - ig.queued.markB > 0.2 then
+                if not (upper and ig.queued.aimTrigger) then target = nil end
             elseif held == 0 then
                 ig.queued.released = true
             end
@@ -2757,11 +2799,9 @@ return function(ig)
         if ig.queued.charge and not ig.hunter:checkWeaponContinueFlag(92) then target = nil end
         -- P16 and P12 use the same ONCE input. Check boost again at execution.
         if target == "spin" and actions.isHold(ig.mode) and ig.boost <= 0 then target = "slash" end
-        -- P18 precedes P12/P13. A confirmed tap can acquire aim during pre-input.
-        if target == "landSpin" and ig.triple and actions.aiming() then target = "upper" end
-        if target == "slash" and ig.mode == 956 and ig.queued.at >= 112 and ig.triple and actions.aiming() then
-            target = "upper"
-            open = math.max(134, ig.queued.at + 2)
+        -- Select P18 before P12 (EX56) or P13/P16 (rise landing) at execution.
+        if target and upper and (ig.queued.aimTrigger or ig.queued.released) then
+            target, open = "upper", e.upper
         end
         if ig.queued.tap then
             if
@@ -2804,7 +2844,7 @@ return function(ig)
         elseif
             ig.frame >= open
             and (not e.live or cancelFlag(e.live))
-            and (not (ig.queued.markB or ig.queued.waitB) or ig.queued.released)
+            and (target == "upper" or not (ig.queued.markB or ig.queued.waitB) or ig.queued.released)
             and (not ig.queued.charge or ig.queued.key == "landCharge" or ig.hunter:checkCancelMotion(
                 ig.chargeCancel:get_data(nil),
                 false
@@ -2826,6 +2866,9 @@ return function(ig)
         end
         actions.observeLink()
         actions.adoptMark(layer)
+        if ig.mode == 970 and ig.bank == 20 and ig.clip == 923 and actions.isHost() then
+            actions.play(layer, 923)
+        end
         -- A native charge release has its own eligibility checks. Only take over a
         -- fresh 2/21 or 2/22 entry. No second input and no simulated charge timer.
         local enteredHold = nativeHold()
@@ -2845,7 +2888,7 @@ return function(ig)
             )
         then
             note("Native hold EX" .. (enteredHold - 900) .. " | " .. ig.status)
-            actions.play(layer, enteredHold)
+            actions.play(layer, enteredHold, nil, true)
             return
         end
         if markingTick(layer) then return end
@@ -2866,7 +2909,9 @@ return function(ig)
                 actions.play(layer, nativeHold())
                 return
             end
-            if not ig.mode and not e.fromDraw and openingTarget(e.rule[4]) and e.at >= e.rule[2] and lostOpening() then
+            -- P47 belongs to the movement transition. A new action cancels it.
+            if not ig.mode and not e.fromDraw and not e.rule.transition
+                and openingTarget(e.rule[4]) and e.at >= e.rule[2] and lostOpening() then
                 actions.requestNative(layer, 2, 0, e.rule[4])
                 return
             end
@@ -2881,9 +2926,7 @@ return function(ig)
         if ig.queued and dispatchQueued(layer, obj, now, beforeClear) then return end
         -- The retail W19 branch owns movement and aim walk.
         if ig.mode and clipEnding and not ig.run.lift then
-            if ig.mode == 970 then
-                actions.play(layer, 923)
-            elseif actions.launches[ig.mode] then
+            if actions.launches[ig.mode] then
                 local axis = ig.run.axis
                 local origin = ig.hunter:get_Landed() and obj:get_Transform():get_Position()
                 actions.play(layer, actions.launches[ig.mode])

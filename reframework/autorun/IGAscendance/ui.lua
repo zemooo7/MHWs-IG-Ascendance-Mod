@@ -1312,15 +1312,14 @@ return function(ig)
                 and order
                 and ig.seen
                 and mask.RT
-                and ig.frame >= order[1]
-                and ig.frame < order[3]
+                and actions.windowOpen(order, ig.frame)
                 and not ig.queued
                 and not ig.expect
             then
                 prompt = prompt .. " | RT+Y"
             end
             local window = mark.enabled and mask.RT and actions.markWindow()
-            if window and ig.frame >= window[1] and ig.frame < window[3] and not ig.queued and not ig.expect then
+            if window and actions.windowOpen(window, ig.frame) and not ig.queued and not ig.expect then
                 prompt = prompt .. (mark.tap and " | RT queued" or " | tap RT")
             end
             if ig.passiveWindow() then prompt = prompt .. " | RB boost" end

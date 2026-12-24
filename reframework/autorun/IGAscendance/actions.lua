@@ -64,7 +64,7 @@ return function(ig)
         [19261] = { 30, 62, 95, 908 }, -- 2/19 @ 20/261
         [19275] = { 29, 65, 80, 908 }, -- 2/19 @ 20/275
         [19276] = { 30, 64, 93, 908 },
-        [19278] = { 15, 47, 57, 908, live = "_BATON_MARKING" },
+        [19278] = { 15, 47, 57, 908, markGate = true },
         [19277] = { 25, 55, 75, 908 }, -- 2/19 @ 20/277
         [21268] = { 99, 130, 260, 908 }, -- 2/21 @ 20/268
         [22267] = { 128, 160, 286, 908 }, -- 2/22 @ 20/267
@@ -105,12 +105,13 @@ return function(ig)
         if ig.category == 2 then return boostWindows[weaponWindowKey()] end
     end
     -- Keep disjoint windows separate, e.g. 20/264 has a closed gap before F72.
-    -- P11. Terminal keys use the live Wp10 cancel flag, capped by MOT duration.
+    -- Slots in the retail ActionToCancelIndexTable_Wp10, not bit numbers.
+    local Y, B, UPPER, FINAL, MARK, ORDER = 0, 11, 12, 20, 26, 39
     local dodgePairs = {
         [19060] = { { 45, 60, 65, 956 } },
         [20060] = { { 45, 60, 65, 956 } },
         [21063] = { { 43, 80, 95, 956 } },
-        [22062] = { { 10, 46, 48, 956, live = "_FINAL_ATTACK" } },
+        [22062] = { { 10, 46, 48, 956 } },
         [23061] = { { 10, 46, 48, 956 } },
     }
     local pairWindows = {
@@ -197,7 +198,7 @@ return function(ig)
             trigger = 80,
             handoff = 82,
             next = 70,
-            order = { 112, 144, 271, "pierce" },
+            order = { 112, 144, 271, "pierce", slot = ORDER },
             action = "cHoldAttackSuper",
             direct = 2,
         },
@@ -207,7 +208,7 @@ return function(ig)
             trigger = 75,
             handoff = 75,
             next = 69,
-            order = { 85, 116, 243, "pierce" },
+            order = { 85, 116, 243, "pierce", slot = ORDER },
             action = "cHoldAttack",
             direct = 1,
         },
@@ -247,10 +248,12 @@ return function(ig)
     -- Read sustained aim from the active hunter, including toggle aim.
     function actions.aiming() return ig.hunter:get_HunterContext():get_IsAim() == true end
     function actions.canUpper(edge) return edge.upper and ig.triple and actions.aiming() end
+    local cancelType = assert(sdk.find_type_definition("app.motion_track.Wp10Cancel"))
+    local cancelRoutes = assert(cancelType:get_field("ActionToCancelIndexTable_Wp10"))
+    ig.chargeCancel = assert(cancelType:get_field("CancelIndex_Charge"))
+
     -- cWp10MoveSlashDirJudge uses the command result at execution, not the
     -- starting stick vector. Retail judgeDir2Attack switches reference in aim.
-    ig.comboCancel = assert(sdk.find_type_definition("app.motion_track.Wp10Cancel"):get_field("CancelIndex_Attack01Combo"))
-    ig.chargeCancel = assert(sdk.find_type_definition("app.motion_track.Wp10Cancel"):get_field("CancelIndex_Charge"))
     ig.dir2 = assert(sdk.find_type_definition("app.HunterUtil"):get_method("judgeDir2Attack"))
 
     local function slashDirection()
@@ -344,16 +347,42 @@ return function(ig)
         return ig.triple and 956 or 957
     end
 
-    local function cancelFlag(field)
-        local seq = ig.hunter:get_field("_HunterMotionSupporter"):getCancelMotionSeq(1)
-        return seq and seq:get_type_definition():get_full_name() == "app.motion_track.Wp10Cancel" and seq:get_field(field)
+    -- EX62 and 278 share the host marking gate, not the second-mark timing.
+    local function markGateOpen()
+        return ig.hunter:checkCancelMotion(cancelRoutes:get_data(nil):get_element(MARK), false)
     end
 
-    function actions.windowOpen(w, at) return at >= w[1] and at < w[3] and (not w.live or at < w[2] or cancelFlag(w.live)) end
+    -- Return (can retain, can execute). Track bytes are cleared when the engine
+    -- transfers them to its cancel flags. A terminal true key can outlive the
+    -- segment, so always expire at its boundary, even on a skipped update.
+    function actions.windowOpen(w, at, upper, buffered)
+        if at < 0 or at >= w[3] then return false, false end
+        local slot = upper and w.upper or w.slot
+        if slot or w.charge then
+            local index
+            if w.charge then
+                if at < w[1] then return false, false end
+                index = ig.chargeCancel:get_data(nil)
+            else
+                index = cancelRoutes:get_data(nil):get_element(slot)
+            end
+            local open = ig.hunter:checkCancelMotion(index, false)
+            -- Where no pre-charge track exists, the charge latch owns the release.
+            if w.charge and not w.preCharge then return true, open end
+            return open or ig.hunter:checkPreCancelMotion(index), open
+        end
+        -- Ascendance-only routes have no equivalent retail cancel slot.
+        if at < w[1] then return false, false end
+        if at < w[2] then return true, false end
+        local open = not w.markGate or markGateOpen()
+        -- On the 962 -> 261 link the host gate can close before the handoff.
+        -- It blocks a new command, but does not discard one already buffered.
+        return open or buffered == true, open
+    end
 
-    local function chooseHold(edge)
-        local n = holdChoice()
-        if n then return { edge[1], edge[2], edge[3], n, live = edge.live } end
+    local function candidate(edge)
+        local keep, ready = actions.windowOpen(edge, ig.frame, actions.canUpper(edge))
+        if keep then return edge, ready end
     end
 
     -- Charge, facing and root motion
@@ -947,7 +976,7 @@ return function(ig)
         [956] = {
             boost = { 112, 144, 271, 908 },
             pair = { 80, 128, 271, "rise" },
-            b = { 112, 135, 271, "slash", upper = 134 },
+            b = { 112, 135, 271, "slash", upper = UPPER },
             y = {
                 112,
                 140,
@@ -974,7 +1003,13 @@ return function(ig)
     }
     -- cBatonSpinSlashSuperSecond has five pairs. Angles are relative to the hunter.
     actions.spinAir = { [941] = 84, [944] = 84, [947] = 84, [950] = 81, [953] = 81 }
-    actions.edges[962] = { pair = { 25, 47, 57, 956 }, boost = { 25, 57, 67, 908, live = "_BATON_MARKING" } }
+    actions.edges[962] = { pair = { 25, 47, 57, 956 }, boost = { 25, 57, 67, 908, markGate = true } }
+    -- Early hold attacks and the late P18 branch are distinct from regular B.
+    for _, edges in pairs(actions.edges) do
+        if edges.y then edges.y.slot = Y end
+        if edges.b then edges.b.slot = B end
+    end
+
     -- Read the native HunterBasic sequence at the actual sample, including late entries.
     -- Do not apply a second rotation on top of the animation's own aim track.
     local function turnSample()
@@ -1092,7 +1127,7 @@ return function(ig)
         [17273] = { 38, 58, 79, first = true },
         [23460] = { 110, 140, 156, first = true },
         [24461] = { 50, 92, 130, first = true },
-        [962] = { 37, 57, 67, live = "_BATON_MARKING" },
+        [962] = { 37, 57, 67, markGate = true },
         [252] = { 30, 60, 93 }, -- 20/252
         [1250] = { 32, 50, 75 }, -- 2/1 @ 20/250
         [5263] = { 29, 71, 103 }, -- 20/263
@@ -1101,7 +1136,7 @@ return function(ig)
         [19261] = { 25, 59, 95 }, -- 2/19 @ 20/261
         [19275] = { 45, 65, 80 }, -- 20/275
         [19276] = { 44, 64, 93 },
-        [19278] = { 27, 47, 57, live = "_BATON_MARKING" },
+        [19278] = { 27, 47, 57, markGate = true },
         [19277] = { 35, 55, 75 }, -- 20/277
         [31254] = { 42, 58, 97 }, -- 20/254
         [908] = { 41, 99, 137 }, -- 520/8
@@ -1113,11 +1148,15 @@ return function(ig)
         [957] = { 22, 58, 67 }, -- 520/57
     }
 
+    for _, w in pairs(markWindows) do
+        if w.first then w.slot = MARK end
+    end
+
     function actions.markWindow()
         if ig.category ~= 2 or ig.bank ~= 20 then return end
         if ig.mode then
             if actions.isHold(ig.mode) and ig.boost <= 0 then return end -- P43 is boost-only.
-            if ig.clip == ig.mode and ig.seen then return markWindows[ig.mode] end
+            if ig.clip == ig.mode and ig.seen and actions.isHost() then return markWindows[ig.mode] end
             return
         end
         return markWindows[weaponWindowKey()]
@@ -1198,7 +1237,14 @@ return function(ig)
         local fresh = start and not mark.entered
         mark.entered = start
         local press = mark.press
-        if press then press.elapsed = press.elapsed and press.elapsed + ig.actor:get_Transform():get_DeltaTime() or 0 end
+        if press then
+            if press.w.first and (press.c ~= ig.actionIndex or press.w ~= actions.markWindow()
+                or ig.frame < press.f - 2 or not actions.windowOpen(press.w, ig.frame)) then
+                mark.press = nil
+            else
+                press.elapsed = press.elapsed and press.elapsed + ig.actor:get_Transform():get_DeltaTime() or 0
+            end
+        end
         -- P43 precedes P49 on boosted holds and P11 on selected trees. P36 stays below both.
         local other = ig.pressed or ig.queued
         local second = mark.tap and not mark.tap.w.first
@@ -1226,9 +1272,13 @@ return function(ig)
                     return true
                 end
             end
-            if a.w ~= actions.markWindow() or a.c ~= ig.actionIndex or ig.frame < a.f - 2 or ig.frame >= a.w[3] then
+            local keep, ready
+            if a.w == actions.markWindow() and a.c == ig.actionIndex and a.src == ig.clip and ig.frame >= a.f - 2 then
+                keep, ready = actions.windowOpen(a.w, ig.frame, false, true)
+            end
+            if not keep then
                 mark.tap = nil
-            elseif ig.frame >= a.w[2] and actions.windowOpen(a.w, ig.frame) then
+            elseif ready then
                 mark.tap = nil
                 if a.w.first then
                     actions.requestNative(layer, 2, 31)
@@ -1379,9 +1429,10 @@ return function(ig)
     end
 
     function actions.order()
+        if not ig.seen or ig.clip ~= ig.mode or not actions.isHost() then return end
         if ig.hostIndex == 54 and not pierce.entryHook then return end
-        if ig.mode == 908 and ig.active then return { 21, 47, 137, "pierce" } end
-        if actions.isPierce(ig.mode) and (ig.boost > 0 or actions.keepsPierce()) then return { 39, 110, 149, "pierce" } end
+        if ig.mode == 908 and ig.active then return { 21, 47, 137, "pierce", slot = ORDER } end
+        if actions.isPierce(ig.mode) and (ig.boost > 0 or actions.keepsPierce()) then return { 39, 110, 149, "pierce", slot = ORDER } end
         local hold = ig.holds[ig.mode]
         if hold and ig.run and ig.run.part == hold.next and ig.boost > 0 then return hold.order end
     end
@@ -1396,51 +1447,56 @@ return function(ig)
         if key == "boost" and (ig.gauge < cost or ig.cool >= 0) then return end
         if actions.sheathed() and key ~= "boost" then return end
         if ig.mode then
-            if not ig.seen then return end
-            if key == "boost" and not actions.isHost() then return end
+            if not ig.seen or ig.clip ~= ig.mode or not actions.isHost() then return end
             if key == "groundCharge" then
                 -- P49 uses the additional charge after the first half, not
                 -- the two distinct BATON_J_HOLD_ATTACK windows for Y+B.
                 if actions.isHold(ig.mode) then
                     if not ig.red or ig.frame < ig.holds[ig.mode].trigger or ig.frame >= actions.ends[ig.mode] then return end
-                    return { ig.holds[ig.mode].trigger, ig.mode == 956 and 139 or 112, actions.ends[ig.mode], "rise" }
+                    return candidate({ ig.holds[ig.mode].trigger, ig.mode == 956 and 139 or 112,
+                        actions.ends[ig.mode], "rise", charge = true, preCharge = ig.mode == 956 })
                 end
                 local open = ig.chargeOpen[ig.mode]
                 local target = holdChoice(true)
                 if open and target and ig.frame >= 0 and ig.frame < actions.ends[ig.mode] and ig.nativeHolds and ig.capable then
                     if ig.mode == 962 then
-                        if ig.frame >= open and ig.frame < 57 then return { open, open, 57, target } end
+                        if ig.frame >= open and ig.frame < 57 then return candidate({ open, open, 57, target, charge = true }) end
                         return
                     end
-                    return { 0, open, actions.ends[ig.mode], target }
+                    return candidate({ 0, open, actions.ends[ig.mode], target, charge = true,
+                        preCharge = actions.isPierce(ig.mode) })
                 end
                 return
             end
             if actions.isHold(ig.mode) then
                 if key == "pair" and not ig.red then return end
                 local pre = ig.mode == 956 and 43 or 22
-                if ig.frame >= pre and ig.frame < 67 then
-                    if key == "pair" then return { pre, ig.mode == 956 and 59 or 60, 67, "rise" } end
-                    if key == "y" then return { pre, 59, 67, "first" } end
-                    if key == "b" then return { pre, 60, 67, ig.boost > 0 and "spin" or "slash" } end
+                if ig.frame < 67 then
+                    if key == "pair" then return candidate({ pre, ig.mode == 956 and 59 or 60, 67, "rise" }) end
+                    if key == "y" then return candidate({ pre, 59, 67, "first", slot = Y }) end
+                    if key == "b" then return candidate({ pre, 60, 67, ig.boost > 0 and "spin" or "slash", slot = B }) end
                 end
             end
             local edge = actions.edges[ig.mode] and actions.edges[ig.mode][key]
-            if not edge or not actions.windowOpen(edge, ig.frame) then return end
-            if edge[4] == 956 then return chooseHold(edge) end
-            return edge
+            if not edge then return end
+            if edge[4] == 956 then
+                local n = holdChoice()
+                if n then return candidate({ edge[1], edge[2], edge[3], n, slot = FINAL }) end
+                return
+            end
+            return candidate(edge)
         end
         if ig.landFrom then
             local rise = ig.landFrom == 924
             if key == "landCharge" and not rise and ig.nativeHolds and ig.capable then
                 local target = holdChoice(true)
-                if target then return { 0, 13, 30, target } end
+                if target then return candidate({ 0, 13, 30, target, charge = true }) end
                 return
             end
-            if key == "y" then return { 0, 12, 30, rise and "third" or "second" } end
+            if key == "y" then return candidate({ 0, 12, 30, rise and "third" or "second", slot = Y }) end
             if key == "b" then
-                if rise then return { 0, 15, 30, "landSpin", upper = 15 } end
-                return { 0, 15, 30, "side" }
+                if rise then return candidate({ 0, 15, 30, "landSpin", upper = B, slot = B }) end
+                return candidate({ 0, 15, 30, "side", slot = B })
             end
             if rise and key == "pair" then return end
         end
@@ -1451,15 +1507,13 @@ return function(ig)
             and ig.category == 2
             and ig.bank == 20
             and weaponWindowKey() == 31254
-            and ig.frame >= 49
-            and ig.frame < 97
             and (key == "y" or key == "b")
         then
-            return { 49, 70, 97, key == "y" and "second" or "slash" }
+            return candidate({ 49, 70, 97, key == "y" and "second" or "slash", slot = key == "y" and Y or B })
         end
         if key == "boost" then
             if actions.sheathed() then return { 0, 0, 99999, "sheathed" } end
-            if idle() then return { 0, 0, 99999, 908 } end
+            if idle() then return { 0, 0, 99999, 908 }, true end
             if actions.drawing() and ig.bank == 20 then
                 if ig.clip == 0 then return { 0, 1, 99999, 908 } end
                 -- The retail capture includes a fresh press after _Move opens
@@ -1468,22 +1522,20 @@ return function(ig)
                 return
             end
             local a = boostWindow()
-            if a and actions.windowOpen(a, ig.frame) then return a end
+            if a then return candidate(a) end
         elseif
             key == "b"
             and ig.triple
             and ig.category == 2
             and ig.actionIndex == 11
             and ig.clip == 260
-            and ig.frame >= 70
-            and ig.frame < 155
         then
             -- P44 accepts a single B with triple up, regardless of the boost timer.
-            return { 70, 80, 155, "nativeFinish" }
+            return candidate({ 70, 80, 155, "nativeFinish", slot = B })
         elseif key == "landCharge" and ig.red and ig.category == 2 and ig.bank == 20 and ig.frame >= 0 then
             -- Both P49 releases use CHARGE, distinct from the earlier Y+B window.
-            if ig.actionIndex == 51 and ig.clip == 352 and ig.frame < 161 then return { 0, 90, 161, "landRise" } end
-            if ig.actionIndex == 52 and ig.clip == 358 and ig.frame < 172 then return { 0, 108, 172, "landRise" } end
+            if ig.actionIndex == 51 and ig.clip == 352 and ig.frame < 161 then return candidate({ 0, 90, 161, "landRise", charge = true }) end
+            if ig.actionIndex == 52 and ig.clip == 358 and ig.frame < 172 then return candidate({ 0, 108, 172, "landRise", charge = true }) end
         elseif
             key == "pair"
             and ig.red
@@ -1511,11 +1563,14 @@ return function(ig)
             if ig.frame >= 42 and ig.frame < 83 then return { 42, 76, 83, "rise" } end
             if ig.frame >= 95 and ig.frame < 286 then return { 95, 150, 286, "rise" } end
         elseif key == "pair" and holdChoice() then
-            if idle() then return { 0, 0, 99999, holdChoice() } end
+            if idle() then return { 0, 0, 99999, holdChoice() }, true end
             local src = pairSource()
             if src then
-                for _, a in ipairs(src) do
-                    if actions.windowOpen(a, ig.frame) then return chooseHold(a) end
+                for i, a in ipairs(src) do
+                    if ig.frame < a[3] then
+                        if i > 1 and ig.frame < a[1] then return end
+                        return candidate({ a[1], a[2], a[3], holdChoice(), slot = FINAL })
+                    end
                 end
             end
         end
@@ -1643,7 +1698,7 @@ return function(ig)
                 and ig.layerRef:get_PrevMotionBankID() == 20
                 and ig.layerRef:get_PrevMotionID() == 962
                 and ig.layerRef:get_PrevFrame() >= 57
-                and cancelFlag("_BATON_MARKING")
+                and markGateOpen()
             then
                 if ig.queued and ig.queued.src == 962 and ig.queued.key == "boost" then
                     pending = ig.queued
@@ -1705,13 +1760,12 @@ return function(ig)
     -- The loops have _All at F0. On EX24 the last F60 keys are still true.
     -- Retail Wp10Cancel entry 30 maps 2/38 to cancel bit 20. The game
     -- consumes and clears the track's _AIR_DODGE before the frame callback.
-    ig.airRoutes = assert(sdk.find_type_definition("app.motion_track.Wp10Cancel"):get_field("ActionToCancelIndexTable_Wp10"))
 
     local function permits(kind, s)
         -- On 467/468 AIR_ATTACK and AIR_DODGE have identical keys. Retail
         -- reports the dodge slot closed even after the shared window opens.
         if kind == "evade" and ig.clip ~= 467 and ig.clip ~= 468 then
-            return ig.hunter:checkCancelMotion(ig.airRoutes:get_data(nil):get_element(30), false)
+            return ig.hunter:checkCancelMotion(cancelRoutes:get_data(nil):get_element(30), false)
         end
         if kind == "charge" and not (s and s.aim) then
             return ig.hunter:checkCancelMotion(ig.chargeCancel:get_data(nil), false)
@@ -2341,7 +2395,7 @@ return function(ig)
             if not ig.ready or not ig.enabled or args[2] ~= ig.baseControllerPtr then return end
             local st = thread.get_hook_storage()
             st.igBase = ig.baseController
-            if ig.mode == 923 then st.igWindup = ig.run.id end
+            if ig.mode == 923 or actions.launches[ig.mode] then st.igWindup = ig.run.id end
             if actions.flying(ig.mode) or ig.spinFall then st.igTakeoff = ig.spinFall or ig.run end
         end, function(ret)
             if not ig.ready or not ig.enabled then return ret end
@@ -2353,7 +2407,7 @@ return function(ig)
                 and (actions.flying(ig.mode) or ig.spinFall)
                 and (
                     st.igTakeoff == (ig.spinFall or ig.run)
-                    or ig.mode == 924 and st.igWindup and st.igWindup == ig.run.riseSource
+                    or st.igWindup and ig.run and st.igWindup == ig.run.launchSource
                 )
             then
                 guarded(update)
@@ -2644,12 +2698,11 @@ return function(ig)
             end
             if ig.prior < 60 and ig.frame >= 60 then note("EX8 reached F60") end
         end
-        -- Linked leads advance in MotionConnect. The EX23 end belongs to doUpdate.
-        if actions.launches[ig.mode] then
-            clipEnding = ig.frame >= 44
-        elseif actions.isHold(ig.mode) then
+        -- MotionConnect owns linked leads. doUpdate owns both launch windups.
+        if actions.isHold(ig.mode) then
             clipEnding = ig.hunter:get_field("_HunterMotionSupporter"):isMotionEnd(0)
-        elseif ig.mode ~= 923 and ig.mode ~= 970 and ig.mode ~= 971 and ig.mode ~= 972 and not ig.leadHosts[ig.mode] then
+        elseif not actions.launches[ig.mode] and ig.mode ~= 923 and ig.mode ~= 970
+            and ig.mode ~= 971 and ig.mode ~= 972 and not ig.leadHosts[ig.mode] then
             clipEnding = ig.frame >= actions.ends[ig.mode]
         end
         ui.updateFeedback()
@@ -2771,16 +2824,16 @@ return function(ig)
             ig.queued.rule = { 0, 0, 99999, 908 }
         end
         local e = ig.queued.rule
-        local open, target = e[2], e[4]
+        local target = e[4]
         if actions.isHold(target) then target = holdChoice(ig.queued.charge) end
         local bound = ig.queued.c == 2 or (ig.queued.c == 1 and commonBoost[ig.queued.i * 1000 + ig.queued.src])
         local changed = bound
             and (
-                ig.queued.c ~= ig.category
+                ig.bank ~= 20
+                or ig.queued.c ~= ig.category
                 or ig.queued.i ~= ig.actionIndex
                 or ig.queued.src ~= ig.clip
                 or ig.frame + 3 < ig.queued.at
-                or (not ig.mode and ig.frame < e[1])
             )
         local canDraw = actions.drawing() and ig.queued.key == "boost" and ig.bank == 20 and (ig.clip == 0 or ig.frame >= 56)
         local held = ig.buttons & ~(ig.locked or 0)
@@ -2801,13 +2854,17 @@ return function(ig)
         if target == "spin" and actions.isHold(ig.mode) and ig.boost <= 0 then target = "slash" end
         -- Select P18 before P12 (EX56) or P13/P16 (rise landing) at execution.
         if target and upper and (ig.queued.aimTrigger or ig.queued.released) then
-            target, open = "upper", e.upper
+            target = "upper"
         end
+        local keep, ready
+        if not changed then keep, ready = actions.windowOpen(e, ig.frame, target == "upper", true) end
+        local delay = ig.queued.chordUntil
+        if delay and ig.frame < delay then ready = false end
         if ig.queued.tap then
             if
                 changed
                 or not ig.triple
-                or ig.frame >= e[3]
+                or not keep
                 or ig.bank ~= 20
                 or ig.category ~= 2
                 or ig.actionIndex ~= 11
@@ -2821,7 +2878,7 @@ return function(ig)
                     ig.queued.released = true
                 end
             end
-            if ig.queued and ig.queued.released and ig.frame >= e[2] then
+            if ig.queued and ig.queued.released and ready then
                 note("Spin triple tap | " .. ig.status)
                 spinFinish(layer, obj)
             end
@@ -2830,26 +2887,20 @@ return function(ig)
         if
             (not ig.mode and not idle() and not routeSource() and not canDraw)
             or changed
-            or ig.frame >= e[3]
+            or not keep
             or not target
             or ((target == "rise" or target == "landRise") and not ig.red)
             or (target == 908 and ig.gauge < cost)
         then
             if ig.queued.key == "boost" then
                 note(("Boost dropped from %d/%d clip=%d F%.2f open=%d gauge=%d | %s"):format(
-                    ig.queued.c, ig.queued.i, ig.queued.src, ig.queued.at, open, math.floor(ig.gauge), ig.status
+                    ig.queued.c, ig.queued.i, ig.queued.src, ig.queued.at, e[2], math.floor(ig.gauge), ig.status
                 ))
             end
             ig.queued = nil
         elseif
-            ig.frame >= open
-            and (not e.live or cancelFlag(e.live))
+            ready
             and (target == "upper" or not (ig.queued.markB or ig.queued.waitB) or ig.queued.released)
-            and (not ig.queued.charge or ig.queued.key == "landCharge" or ig.hunter:checkCancelMotion(
-                ig.chargeCancel:get_data(nil),
-                false
-            ))
-            and (target ~= "slash" or ig.hunter:checkCancelMotion(ig.comboCancel:get_data(nil), false))
         then
             executeFollowUp(layer, obj, target, beforeClear)
             return true
@@ -2911,7 +2962,7 @@ return function(ig)
             end
             -- P47 belongs to the movement transition. A new action cancels it.
             if not ig.mode and not e.fromDraw and not e.rule.transition
-                and openingTarget(e.rule[4]) and e.at >= e.rule[2] and lostOpening() then
+                and openingTarget(e.rule[4]) and e.openAtPress and not e.chordUntil and lostOpening() then
                 actions.requestNative(layer, 2, 0, e.rule[4])
                 return
             end
@@ -2926,19 +2977,7 @@ return function(ig)
         if ig.queued and dispatchQueued(layer, obj, now, beforeClear) then return end
         -- The retail W19 branch owns movement and aim walk.
         if ig.mode and clipEnding and not ig.run.lift then
-            if actions.launches[ig.mode] then
-                local axis = ig.run.axis
-                local origin = ig.hunter:get_Landed() and obj:get_Transform():get_Position()
-                actions.play(layer, actions.launches[ig.mode])
-                if ig.mode then
-                    -- The new ID can still be paired with the old clip's end frame.
-                    if layer:get_MotionID() == ig.mode and layer:get_Frame() > 0 then layer:set_Frame(0.0) end
-                    if origin then
-                        ig.run.originY, ig.run.axis = origin.y, axis
-                        ig.run.startX, ig.run.startZ = origin.x, origin.z
-                    end
-                end
-            elseif actions.isHost() then
+            if actions.isHost() then
                 actions.requestNative(layer, 1, 14)
             else
                 actions.stop(layer, "Ready")

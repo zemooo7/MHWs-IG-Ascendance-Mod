@@ -2358,15 +2358,17 @@ return function(ig)
             ig.run.passPending = { bug = bug, spec = spec, run = meter.id }
             ui.feedbackLog("insect_request host=" .. spec.id .. " motion=" .. spec.motion, at)
         end
-        -- The hold and landing actions both delegate to cWp10BatonAttackBase.
+        -- Hold, landing, spin and marking hosts delegate to cWp10BatonAttackBase.
         -- Consume the end of the windup before execAction records the whole action as ended.
-        function combat.finishRise(ret)
+        function combat.finishWindup(ret)
             local st = thread.get_hook_storage()
-            local run = st.igRiseRun
+            local run = st.igWindupRun
             if not run or run ~= ig.run or (sdk.to_int64(ret) & 0xffffffff) ~= 1 then return end
+            local nextClip = ig.mode == 923 and 924 or actions.launches[ig.mode]
             local ctrl = ig.baseController
             if
-                not ig.ready
+                not nextClip
+                or not ig.ready
                 or not ig.enabled
                 or reframework:is_drawing_ui()
                 or ig.hunter:get_WeaponHandling() ~= ig.weapon
@@ -2376,7 +2378,7 @@ return function(ig)
                 or not ig.readSource(ig.layerRef)
                 or not actions.isHost()
                 or ig.bank ~= 20
-                or ig.clip ~= 923
+                or ig.clip ~= ig.mode
                 or not ig.layerRef:get_StateEndOrNextEndOfMotion()
                 or not ig.hunter:get_Landed()
             then
@@ -2384,23 +2386,25 @@ return function(ig)
             end
             local origin = ig.actor:get_Transform():get_Position()
             run.last = ig.frame
-            actions.play(ig.layerRef, 924)
-            if ig.mode ~= 924 then return end
-            -- Session 0.3.61 recorded the windup clock on the new motion ID.
-            if ig.layerRef:get_MotionID() == 924 and ig.layerRef:get_Frame() > 0 then ig.layerRef:set_Frame(0.0) end
+            actions.play(ig.layerRef, nextClip)
+            if ig.mode ~= nextClip then return end
+            -- The old motion clock can survive the ID change for one update.
+            if ig.layerRef:get_MotionID() == nextClip and ig.layerRef:get_Frame() > 0 then ig.layerRef:set_Frame(0.0) end
             ig.run.originY, ig.run.startX, ig.run.startZ = origin.y, origin.x, origin.z
-            ig.run.riseSource = run.id
+            ig.run.launchSource, ig.run.axis = run.id, run.axis
             st.igResult = 0
-            note(("Rise END -> EX24 run=%d source=%d F%.3f"):format(meter.id, run.id, ig.frame))
+            note(("%s END -> EX%d run=%d source=%d F%.3f"):format(
+                nextClip == 924 and "Rise" or "Spin", nextClip - 900, meter.id, run.id, ig.frame
+            ))
         end
         local function shoot(args, storage)
             if
                 ig.ready
                 and ig.enabled
-                and ig.mode == 923
+                and (ig.mode == 923 or actions.launches[ig.mode])
                 and ig.baseController:get_CurrentAction() == sdk.to_managed_object(args[2])
             then
-                storage.igRiseRun = ig.run
+                storage.igWindupRun = ig.run
             end
             local action, at = source(neutral)
             if not action or action ~= sdk.to_managed_object(args[2]) then return end
@@ -3151,6 +3155,6 @@ return function(ig)
         bind(pass .. "cAttackPenetrate", "doUpdate", 0, tornadoUpdate, endFlightCall)
         bind("app.Wp10Insect", "requestActiveAttackCol", 1, activate, afterActivate)
         bind("app.Wp10Insect", "requestChangePassAction", 7, joint)
-        bind("app.Wp10Action.cWp10BatonAttackBase", "doUpdate", 0, shoot, combat.finishRise)
+        bind("app.Wp10Action.cWp10BatonAttackBase", "doUpdate", 0, shoot, combat.finishWindup)
     end
 end

@@ -4,7 +4,7 @@
 -- mode is the active custom move. expect tracks a requested action until the controller confirms it.
 -- pressed is the latest input. queued retains an accepted input until its window opens.
 local ig = {
-    version = "0.5.4",
+    version = "0.6.0-dev.1",
     actions = {},
     combat = {},
     ui = {},
@@ -564,10 +564,8 @@ local function capture(downMask, raw, command)
         actions.syncLand()
         ig.status = ig.describeAction()
         if actions.flying(ig.mode) then actions.observeLift(ig.actor) end
-    elseif
-        (not ig.mode or ig.leadHosts[ig.mode])
-        and (new ~= 0 or releaseB or dodgePressed or rtChanged or (ig.expect and ig.expect.returning))
-    then
+    elseif new ~= 0 or releaseB or dodgePressed or rtChanged or (ig.expect and ig.expect.returning) then
+        -- Match the live cancel flags to the current clip and segment at input time.
         if not ig.readSource(ig.layerRef) then return end
         if ig.expect and ig.expect.returning then actions.confirmReturn() end
         if ig.bank ~= 20 and not actions.sheathed() then return end
@@ -605,14 +603,9 @@ local function capture(downMask, raw, command)
             and bits == mask.Y
             and new == mask.Y
             and (raw & ((mask.A or 0) | (mask.X or 0))) == 0
-            and ig.seen
-            and actions.isHost()
-            and ig.clip == ig.mode
-            and ig.layerRef
-            and ig.layerRef:get_MotionID() == ig.mode
         then
-            local f = ig.layerRef:get_Frame()
-            if f >= order[1] and f < order[3] then
+            local f = ig.frame
+            if actions.windowOpen(order, f) then
                 local selected, why = actions.pierceChoice()
                 if selected then
                     ig.pressed = { key = "pierce", rule = order, src = ig.mode, c = ig.category, i = ig.actionIndex, at = f }
@@ -668,10 +661,6 @@ local function capture(downMask, raw, command)
         if time >= (ig.chargeOpen[ig.mode] and 1.2 or 0.8) then key = "groundCharge" end
     end
     if (key or dodgePressed or releaseB) and actions.airInput(key, dodgePressed, releaseB, new, raw, bits) then return end
-    if key and ig.mode then
-        if ig.layerRef:get_MotionID() ~= ig.clip then return end
-        ig.frame = ig.layerRef:get_Frame()
-    end
     if
         ig.queued
         and key
@@ -684,7 +673,8 @@ local function capture(downMask, raw, command)
         if ig.pressed and ig.pressed.key ~= "boost" then ig.pressed = nil end
         if ig.queued and ig.queued.key ~= "boost" then ig.queued = nil end
     end
-    local e = key and actions.route(key)
+    local e, ready
+    if key then e, ready = actions.route(key) end
     if ig.queued and (ig.queued.charge or ig.queued.waitB) then
         local repeatTap = ig.queued.waitB and ig.queued.released and key == ig.queued.key
         if ((new & mask.B) ~= 0 and not repeatTap) or dodgeGround then ig.queued = nil end
@@ -699,7 +689,7 @@ local function capture(downMask, raw, command)
             math.floor(ig.gauge), ig.cool, tostring(ig.expect ~= nil), ig.status
         ))
     end
-    -- A successful pre-cancel keeps its opening frame. Repeated edges and
+    -- Keep the original segment and chord deadline. Repeated edges and
     -- valid lower-priority branches must not also reach the retail host.
     if ig.queued and e then
         local q = ig.queued
@@ -709,7 +699,7 @@ local function capture(downMask, raw, command)
             or q.src ~= (ig.mode or ig.clip)
             or ig.frame + 3 < q.at
             or ig.frame >= q.rule[3]
-            or not actions.route(q.key)
+            or (not q.rule.markGate and not actions.route(q.key))
         then
             ig.queued = nil
         else
@@ -740,15 +730,12 @@ local function capture(downMask, raw, command)
                 or (not ig.mode and (e[4] == "second" or e[4] == "slash"))
                 or ig.mode and actions.edges[ig.mode] and actions.edges[ig.mode].pair
             )
-        if mayBoost or mayPair or e.upper then
-            local open = ig.frame + 2
-            if open > (e.upper or e[2]) and open < e[3] then
-                -- A released ONCE can gain P18 while the chord is still forming.
-                local regular = (mayBoost or mayPair) and math.max(open, e[2]) or e[2]
-                e = { e[1], regular, e[3], e[4], live = e.live, upper = e.upper and open }
-            end
-        end
         ig.pressed = { key = key, rule = e, src = ig.mode or ig.clip, c = ig.category, i = ig.actionIndex, at = ig.frame }
+        ig.pressed.openAtPress = ready
+        -- A chord delay is independent of the engine's changing permission.
+        if (mayBoost or mayPair or e.upper) and ig.frame + 2 < e[3] then
+            ig.pressed.chordUntil = ig.frame + 2
+        end
         ig.pressed.aimTrigger = aimTrigger
         if waitB then
             -- P49 precedes P18. The native charge handler must see B through release.
@@ -1313,15 +1300,18 @@ local function hook()
                 end
                 -- The borrowed first mark caches normal B even during pre-input.
                 -- EX31 already owns this tap. Keep held B visible for charge.
+                local queued = ig.pressed or ig.queued
                 local markResult = st.markResult
                 st.markResult = nil
                 if
                     markResult
+                    and queued and queued.rule[4] == "markB"
                     and markResult:checkNormalCommand(24)
                     and ig.readSource(ig.layerRef)
                     and ig.bank == 20
                     and ig.clip == 931
                     and actions.isHost()
+                    and actions.windowOpen(queued.rule, ig.frame)
                 then
                     markResult:get_field("_CommandResultNormal"):call("off(System.Int32)", 24)
                     note("Second mark reserved B run=" .. meter.id)
@@ -1330,7 +1320,6 @@ local function hook()
                 -- Dive landings also latch normal Y for 2/7 before EX70 starts.
                 local rise = st.riseResult
                 st.riseResult = nil
-                local queued = ig.pressed or ig.queued
                 if rise and ig.readSource(ig.layerRef) and ig.bank == 20 then
                     local pending = queued and queued.rule[4] == "landRise" and queued.key == "pair"
                         and ig.actionIndex == queued.i and ig.clip == queued.src

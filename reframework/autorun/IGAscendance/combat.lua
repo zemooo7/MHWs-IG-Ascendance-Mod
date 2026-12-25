@@ -2052,26 +2052,20 @@ return function(ig)
         end
     end
 
-    -- cAirDodge.doEnter calls beginDodgeNoHit(WP10_AIR_DODGE). Retail
-    -- creates common sensor 88 only with one of the three dodge skills.
+    -- Retail still handles beginDodgeNoHit(11) and any ordinary dodge skills.
+    -- The extra receiver belongs to the local weapon, never the hunter pool.
     function combat.bindEvade()
-        local pending, disabled
+        local disabled
         local function owned(s)
             local setup = s.shell:get_Setting()
             return setup and setup:get_ShootingInfo() == s.ticket
         end
         local function release(s)
-            if not s.manual and s.extra <= 0 then return end
-            if not s.shell:isInUse() or s.shell:isRequestDestroy() or not owned(s) then return end
-            if not s.manual then
-                local left = s.part:get_field("_LifeTimerOverWrite") - s.extra
-                if left > 0 then
-                    s.part:setLifeTimerLimit(left)
-                    return
-                end
+            if s.shell and s.shell:isInUse() and not s.shell:isRequestDestroy() and owned(s) then
+                local reason = sdk.find_type_definition("ace.ShellDef.ShellDestroyRequestType"):get_field("LIFESPAN")
+                s.shell:requestDestroy(reason:get_data(nil))
             end
-            local reason = sdk.find_type_definition("ace.ShellDef.ShellDestroyRequestType"):get_field("LIFESPAN")
-            s.shell:requestDestroy(reason:get_data(nil))
+            if s.handler == ig.hunter:get_WeaponHandling() then s.handler:resetMikiriCashInfo() end
         end
         function combat.endEvade(clear)
             local s = ig.evade
@@ -2088,20 +2082,33 @@ return function(ig)
         local function isolate(fn, ...)
             local ok, err = pcall(fn, ...)
             if not ok then
-                disabled, pending = true, nil
+                disabled = true
                 combat.endEvade(true)
                 note("Perfect air dodge disabled " .. tostring(err))
             end
         end
-        local function setup(part)
-            if part:get_field("_Hunter") == ig.hunter and part:get_ParamMikiri():get_MikiriType() == 6 then
-                pending.part = part
-            end
+        local function enter(action)
+            if action:get_Chara() ~= ig.hunter then return end
+            -- The original doEnter finishes by writing a zero landing delay.
+            ig.hunter:set_field("_LandIgnoreTimer", single(0.2))
+            if disabled then return end
+            local wp = ig.hunter:get_Weapon()
+            local list = wp:get_field("_ShellCreateController"):get_ShellList()
+            local package = list:getShellPackage(10)
+            assert(package and (package:get_ShellNameHash() & 0xffffffff) == 0x4d1899e4
+                and package:get_AttackCollisionID() == 6, "Missing WP10 air dodge in IGGallery.pak")
+            ig.weapon:resetMikiriCashInfo()
+            ig.evade = { action = action, handler = ig.weapon }
         end
-        -- All four OBT directions set ActionTrg3 at F0. WP10_JUST_DODGE
-        -- uses its own 0.4 s lifetime, separate from the ordinary dodge.
+        -- All four OBT directions raise ActionTrg3 at F0. Retail lacks this
+        -- event. Use the first main-phase update after its updateCharge call.
         local rates = { [0] = 1, 1.05, 1.10, 1.15, 1.20, 1.25 }
-        local function begin()
+        local function begin(s)
+            if ig.hunter:get_WeaponHandling() ~= s.handler then
+                combat.endEvade(true)
+                return
+            end
+            if s.action:get_field("_Phase") ~= 0 then return end
             local skill = ig.hunter:get_HunterSkill()
             local rate = single(rates[skill:getSkillDodgeNoHitLv()])
             local prepare = ig.hunter:get_field("_HunterComp"):get_field("Prepare")
@@ -2110,42 +2117,32 @@ return function(ig)
                 rate = rate * single(1.2)
             end
             if ig.boost > 0 then rate = rate * 1.5 end
-            local duration = single(single(0.4) * rate)
-            local s = pending
-            if not s.part then
-                -- Native skill gate in beginDodgeNoHit. Never duplicate a native
-                -- sensor when the game suppressed it or setup was not observed.
-                if skill:checkSkillActive(116) or skill:checkSkillActive(218) or skill:checkSkillActive(219) then
-                    note("Air dodge native sensor not observed")
-                    return
-                end
-                local info = sdk.create_instance("app.cShellShootingInfo"):add_ref()
-                info:call(".ctor()")
-                local pos = info:get_StartPos()
-                pos:set_field("_HasValue", true)
-                pos:set_field("_Value", ig.actor:get_Transform():get_Position())
-                info:set_StartPos(pos)
-                local shell = ig.hunter:createShell(88, info, nil)
-                if not shell then
-                    note("Air dodge sensor unavailable")
-                    return
-                end
-                s.manual, s.shell, s.ticket = true, shell, info
-                ig.evade = s
-                assert(s.part and s.part:get_Shell() == shell, "Missing SKILL_115 setup")
-            else
-                s.shell = s.part:get_Shell()
-                s.ticket = assert(s.shell:get_Setting():get_ShootingInfo())
-                -- The retail callback has set the actual skill timer. Share one
-                -- sensor but keep both deadlines on its own game-time clock.
-                local native = s.part:get_field("_LifeTimerOverWrite")
-                assert(native > 0, "Invalid native air dodge timer")
-                s.extra = single(duration - native)
-                ig.evade = s
+            local info = sdk.create_instance("app.cShellShootingInfo"):add_ref()
+            info:call(".ctor()")
+            local transform = ig.actor:get_Transform()
+            local pos, rot = info:get_StartPos(), info:get_StartRot()
+            pos:set_field("_HasValue", true)
+            pos:set_field("_Value", transform:get_Position())
+            rot:set_field("_HasValue", true)
+            rot:set_field("_Value", transform:get_Rotation())
+            info:set_StartPos(pos)
+            info:set_StartRot(rot)
+            s.ticket = info
+            s.shell = s.handler:createShell(10, info, nil)
+            if not s.shell then
+                note("WP10 air dodge creation failed")
+                combat.endEvade(false)
+                return
             end
-            if s.manual or s.extra > 0 then s.part:setLifeTimerLimit(duration) end
-            if s.manual then ig.hunter:onHunterContinueFlag(0) end -- NO_HIT on the creation frame
-            note(("Air dodge sensor %s %.4fs"):format(s.manual and "common" or "native", duration))
+            assert(owned(s), "WP10 air dodge ticket mismatch")
+            -- Only this instance's TIMER changes. Both skill sensors and the
+            -- shared parameter object retain their original lifetimes.
+            local timer = s.shell:get_field("_LifeTimer")
+            local duration = single(timer:get_field("_Limit") * rate)
+            timer:set_field("_Limit", duration)
+            s.shell:set_field("_LifeTimer", timer)
+            ig.hunter:onHunterContinueFlag(0)
+            note(("Air dodge sensor WP10 %.4fs"):format(duration))
         end
         local function vibrate()
             local guid = ValueType.new(sdk.find_type_definition("System.Guid"))
@@ -2166,24 +2163,19 @@ return function(ig)
         end
         local function contact(args)
             local s = ig.evade
+            -- Weapon hit handling requests destruction before doHitMikiri.
+            -- Observe the matching receiver before native skill deduplication.
             if sdk.to_managed_object(args[2]) ~= ig.hunter
                 or sdk.to_managed_object(args[3]):get_DamageObj() ~= s.shell:get_GameObject()
                 or not owned(s)
+                or s.shell:get_field("_LifeTimer"):get_field("_IsTimeOut")
+                or ig.baseController:get_CurrentAction() ~= s.action
+                or ig.hunter:get_WeaponHandling() ~= s.handler
+                or ig.hunter:get_StandState() ~= 1
+                or ig.hunter:checkHunterContinueFlag(92)
             then
                 return
             end
-            -- WP10_JUST_DODGE allows native skill checks throughout a valid
-            -- contact. Keep a longer retail skill window independent of the bonus.
-            local left = s.part:get_field("_LifeTimerOverWrite")
-            local id = ig.ready and ig.enabled and ig.baseController:get_CurrentActionID()
-            local valid = left > 0 and (s.manual or left > -s.extra)
-                and id and sdk.get_native_field(id, AT, "_Category") == 2
-                and sdk.get_native_field(id, AT, "_Index") == 38
-                and ig.hunter:get_WeaponHandling() == ig.weapon
-                and ig.hunter:get_StandState() == 1
-                and not ig.hunter:checkHunterContinueFlag(92)
-            if not valid and (s.manual or left <= math.max(0, s.extra)) then args[4] = sdk.to_ptr(0) end
-            if not valid or s.won then return end
             s.won, ig.evadeBonus = true, true
             ig.hunter:startHyperArmorTimer(0.5)
             note("Perfect air dodge")
@@ -2196,51 +2188,37 @@ return function(ig)
             end
         end
         isolate(function()
-            local hunter = sdk.find_type_definition("app.HunterCharacter")
-            local mikiri = sdk.find_type_definition("app.mcShellPlMikiri")
-            -- Retail shootBodyAxis ends doEnter with zero landing delay.
-            -- Restore the WP10 air dodge delay after it writes the velocity.
             local dodge = sdk.find_type_definition("app.Wp10Action.cAirDodge")
             sdk.hook(assert(dodge:get_method("doEnter")), function(args)
-                if ig.ready and ig.enabled and not reframework:is_drawing_ui()
-                    and sdk.to_managed_object(args[2]):get_Chara() == ig.hunter
-                then
-                    thread.get_hook_storage().igAirLaunch = ig.hunter
+                if ig.ready and ig.enabled and not reframework:is_drawing_ui() then
+                    thread.get_hook_storage().igAirLaunch = sdk.to_managed_object(args[2])
                 end
             end, function(ret)
-                local actor = thread.get_hook_storage().igAirLaunch
-                if actor then actor:set_field("_LandIgnoreTimer", single(0.2)) end
+                local action = thread.get_hook_storage().igAirLaunch
+                if action then isolate(enter, action) end
                 return ret
             end)
-            sdk.hook(assert(mikiri:get_method("onSetup")), function(args)
-                if pending then thread.get_hook_storage().igSensor = sdk.to_managed_object(args[2]) end
+            sdk.hook(assert(dodge:get_method("doUpdate")), function(args)
+                local s = ig.evade
+                if s and not s.shell and sdk.to_managed_object(args[2]) == s.action then
+                    thread.get_hook_storage().igAirDodge = s
+                end
             end, function(ret)
-                if pending then isolate(setup, thread.get_hook_storage().igSensor) end
+                local s = thread.get_hook_storage().igAirDodge
+                if s and s == ig.evade then isolate(begin, s) end
                 return ret
             end)
-            sdk.hook(assert(hunter:get_method("doHitMikiri")), function(args)
-                if ig.evade then isolate(contact, args) end
+            -- cAirDodge inherits exit. Release before another action starts,
+            -- including consecutive air dodges with the same action ID.
+            local base = sdk.find_type_definition("app.cCharacterActionBase")
+            sdk.hook(assert(base:get_method("exit")), function(args)
+                if ig.evade and sdk.to_managed_object(args[2]) == ig.evade.action then combat.endEvade(false) end
             end, function(ret) return ret end)
-            sdk.hook(assert(hunter:get_method("beginDodgeNoHit")), function(args)
-                if
-                    ig.ready
-                    and ig.enabled
-                    and not disabled
-                    and (sdk.to_int64(args[3]) & 0xffffffff) == 11
-                    and sdk.to_managed_object(args[2]) == ig.hunter
-                    and not reframework:is_drawing_ui()
-                then
-                    combat.endEvade(false)
-                    pending = {}
-                    thread.get_hook_storage().igAirDodge = true
-                end
-            end, function(ret)
-                if pending and thread.get_hook_storage().igAirDodge then
-                    isolate(begin)
-                    pending = nil
-                end
-                return ret
-            end)
+            local hunter = sdk.find_type_definition("app.HunterCharacter")
+            sdk.hook(assert(hunter:get_method("doHitMikiri")), function(args)
+                local s = ig.evade
+                if s and s.shell and not s.won and ig.ready and ig.enabled then isolate(contact, args) end
+            end, function(ret) return ret end)
         end)
     end
 

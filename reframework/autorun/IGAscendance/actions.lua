@@ -1437,8 +1437,7 @@ return function(ig)
         if hold and ig.run and ig.run.part == hold.next and ig.boost > 0 then return hold.order end
     end
     -- P20/P21 use normal WALK on execution, including a Y accepted this update.
-    local function walking(beforeClear)
-        if beforeClear ~= nil then return beforeClear end
+    local function walking()
         return ig.hunter:get_HunterContext():get_CommandResult():checkNormalCommand(0)
     end
 
@@ -1768,7 +1767,11 @@ return function(ig)
             return ig.hunter:checkCancelMotion(cancelRoutes:get_data(nil):get_element(30), false)
         end
         if kind == "charge" and not (s and s.aim) then
-            return ig.hunter:checkCancelMotion(ig.chargeCancel:get_data(nil), false)
+            -- EX24 and the five spin clips use CHARGE and Pre_CHARGE.
+            -- Read both stages from the same slot, including during hitstop.
+            local index = ig.chargeCancel:get_data(nil)
+            local open = ig.hunter:checkCancelMotion(index, false)
+            return open, not open and ig.hunter:checkPreCancelMotion(index)
         end
         return ig.hunter:checkCancelMotion(airAttack:get_data(nil), false)
     end
@@ -1867,14 +1870,13 @@ return function(ig)
         end
         if
             dodge
-            and (bits & mask.RB) == 0
+            and (raw & mask.RB) == 0
             and (raw & (mask.X or 0)) == 0
             and enoughStamina()
             and (ig.frame < open or permits("evade", s) or canBufferAim(s))
         then
             s.evade = open
-            ig.locked = (ig.locked or 0) | mask.A
-            ig.clearNext = true
+            ig.claim(mask.A)
         end
         if releaseB and ig.hunter:checkWeaponContinueFlag(92) and ig.weapon:get_ChargeTimer() >= 0.8 then
             if a and a.wait then
@@ -1895,8 +1897,7 @@ return function(ig)
             s.attack = { key = key, open = open, at = ig.frame, delay = delay, wait = wait }
         end
         if not wait and key ~= "charge" then
-            ig.locked = (ig.locked or 0) | bits
-            ig.clearNext = true
+            ig.claim(bits)
         end
     end
 
@@ -1936,7 +1937,7 @@ return function(ig)
         if s.attack and s.attack.key == "charge" and (new & mask.B) ~= 0 then s.attack = nil end
         if
             dodge
-            and (bits & mask.RB) == 0
+            and (raw & mask.RB) == 0
             and (raw & (mask.X or 0)) == 0
             and (fall or rise or ig.frame >= 20)
             and enoughStamina()
@@ -1944,8 +1945,7 @@ return function(ig)
             local open = fall and 0 or rise and 8 or 35
             if ig.frame < open or permits("evade") then
                 s.evade = open
-                ig.locked = (ig.locked or 0) | mask.A
-                ig.clearNext = true
+                ig.claim(mask.A)
             end
         end
         if releaseB and ig.hunter:checkWeaponContinueFlag(92) and ig.weapon:get_ChargeTimer() >= 0.8 then
@@ -1960,8 +1960,11 @@ return function(ig)
             return true
         end
 
-        local open = fall and 0 or rise and (key == "charge" and 50 or 26) or 35
-        if ig.frame >= open and not permits(key) then return true end
+        local open = (fall or key == "charge") and 0 or rise and 26 or 35
+        if ig.frame >= open then
+            local ready, pre = permits(key)
+            if not ready and not pre then return true end
+        end
         local a = s.attack
         local wait = key == "b" and ig.hunter:checkWeaponContinueFlag(92)
         -- P23 before P24 before P30. An unreleased B is not an ONCE_AIR command.
@@ -1974,7 +1977,7 @@ return function(ig)
                     or key == "charge"
                     or a.wait
                     or (key == "b" and a.key == "y")
-                    or (key == "y" and a.key == "charge" and ig.frame < a.open)
+                    or (key == "y" and a.key == "charge" and not permits("charge"))
                 )
             )
         then
@@ -1983,16 +1986,16 @@ return function(ig)
             if key == "pair" then note(("Air dive buffered clip=%d F%.2f open=%d"):format(ig.clip, ig.frame, open)) end
         end
         if not wait and key ~= "charge" then
-            ig.locked = (ig.locked or 0) | bits
-            ig.clearNext = true
+            ig.claim(bits)
         end
         return true
     end
 
     -- P22 after dodge, dive, B and Y. The borrowed ground actions would read
-    -- a ground mark here. Read the player's resolved commands before clearResult.
+    -- a ground mark here. Return only the normal and cancel commands used.
     function actions.airCommands(s, result)
         s.airNext = nil
+        if ig.resume then return end
         local index = airAttack:get_data(nil)
         local open = ig.hunter:checkCancelMotion(index, false)
         if not open and not ig.hunter:checkPreCancelMotion(index) then
@@ -2001,7 +2004,7 @@ return function(ig)
         end
         if open and result:checkCancelCommand(59) then
             s.airNext = 30
-            return true
+            return nil, 59
         end
         if mark.enabled then
             local rt = s.airRT
@@ -2023,15 +2026,15 @@ return function(ig)
             if rt.pending and open then
                 s.airNext = 32
                 -- A buffered release was already consumed on the earlier tick.
-                return released or result:checkCancelCommand(63)
+                return released and 29, result:checkCancelCommand(63) and 63
             end
-            if released then return true end
+            if released then return 29 end
         end
         -- Retail's AIR block checks AIM_SP_B directly. Its flag table contains
         -- no WP10_DISABLE_AIR_AIM_ATTACK entry corresponding to Beta 231.
         if open and not s.aim and ig.aimCount < 3 and result:checkCancelCommand(63) then
             s.airNext = 25
-            return true
+            return nil, 63
         end
     end
 
@@ -2086,8 +2089,9 @@ return function(ig)
         if elapsed < 0 then elapsed = elapsed + (ig.clip == 190 and 52 or 30) end
         if ig.frame < a.open or elapsed < a.delay then return end
         local k = a.key
-        if not permits(k, s) then
-            if not canBufferAim(s) then s.attack = nil end
+        local ready, pre = permits(k, s)
+        if not ready then
+            if not pre and not canBufferAim(s) then s.attack = nil end
             return
         end
         s.attack = nil
@@ -2709,7 +2713,7 @@ return function(ig)
         ig.prior = ig.frame
         return true, clipEnding
     end
-    local function executeFollowUp(l, obj, target, beforeClear)
+    local function executeFollowUp(l, obj, target)
         if target == "slash" or target == "landSpin" then
             local dir = slashDirection()
             if not dir then
@@ -2746,13 +2750,13 @@ return function(ig)
             local walk = ig.mode == 920
                 or actions.isPierce(ig.mode)
                 or (actions.isHold(ig.mode) and (ig.boost <= 0 or ig.run.part == ig.holds[ig.mode].next))
-            if walk and walking(beforeClear) then
+            if walk and walking() then
                 actions.requestNative(l, 2, ig.triple and 18 or 17)
             else
                 actions.requestNative(l, 2, ig.triple and 5 or 0)
             end
         elseif target == "second" then
-            if walking(beforeClear) then
+            if walking() then
                 actions.requestNative(l, 2, ig.triple and 20 or 19)
             else
                 actions.requestNative(l, 2, ig.triple and 6 or 1)
@@ -2804,7 +2808,7 @@ return function(ig)
     end
 
     -- A consumed command ends this update, even when it cancels instead of playing.
-    local function dispatchQueued(layer, obj, now, beforeClear)
+    local function dispatchQueued(layer, obj, now)
         if not ig.mode and actions.isHold(ig.queued.rule[4]) and nativeHold() and ig.boost > 0 then
             actions.play(layer, nativeHold())
             return true
@@ -2902,12 +2906,12 @@ return function(ig)
             ready
             and (target == "upper" or not (ig.queued.markB or ig.queued.waitB) or ig.queued.released)
         then
-            executeFollowUp(layer, obj, target, beforeClear)
+            executeFollowUp(layer, obj, target)
             return true
         end
     end
 
-    function actions.update(layer, obj, dt, now, beforeClear, boostAtEntry)
+    function actions.update(layer, obj, dt, now, boostAtEntry)
         if combat.passiveUpdate(layer, dt) then return end
         if ig.toggleTick(layer, dt) or spinAirTick(layer, obj) then return end
         local aim = aimSource()
@@ -2974,7 +2978,7 @@ return function(ig)
             end
             if ig.mode or idle() or routeSource() or (actions.drawing() and e.key == "boost") then ig.queued = e end
         end
-        if ig.queued and dispatchQueued(layer, obj, now, beforeClear) then return end
+        if ig.queued and dispatchQueued(layer, obj, now) then return end
         -- The retail W19 branch owns movement and aim walk.
         if ig.mode and clipEnding and not ig.run.lift then
             if actions.isHost() then

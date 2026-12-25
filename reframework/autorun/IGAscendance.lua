@@ -4,7 +4,7 @@
 -- mode is the active custom move. expect tracks a requested action until the controller confirms it.
 -- pressed is the latest input. queued retains an accepted input until its window opens.
 local ig = {
-    version = "0.6.0-dev.1",
+    version = "0.6.0-dev.2",
     actions = {},
     combat = {},
     ui = {},
@@ -30,7 +30,7 @@ local ig = {
     spinIntro = false,
     buttons = 0,
     inputSource = "HID",
-    clearNext = false,
+    claimed = 0,
     boost = 0,
     cool = -1,
     gauge = 600,
@@ -162,7 +162,7 @@ local function leave()
         clearGain()
     end
     ig.reset()
-    ig.ready, ig.hunter, ig.locked, ig.clearNext, ig.layerRef = false, nil, false, false, nil
+    ig.ready, ig.hunter, ig.locked, ig.claimed, ig.layerRef = false, nil, false, 0, nil
     ig.boost, ig.cool, ig.buttons, ig.lastNativeHold = 0, -1, 0, nil
     ig.weapon, ig.armed, ig.area = nil, nil, nil
 end
@@ -511,6 +511,13 @@ do
     end
 end
 
+-- Hold the physical buttons until release. Consume their resolved commands
+-- only on the update that accepted them, including simultaneous air inputs.
+function ig.claim(buttons)
+    ig.locked = (ig.locked or 0) | buttons
+    ig.claimed = ig.claimed | buttons
+end
+
 local function capture(downMask, raw, command)
     ig.toggleCapture(downMask, raw, command)
     local pair = mask.Y | mask.B
@@ -609,8 +616,7 @@ local function capture(downMask, raw, command)
                 local selected, why = actions.pierceChoice()
                 if selected then
                     ig.pressed = { key = "pierce", rule = order, src = ig.mode, c = ig.category, i = ig.actionIndex, at = f }
-                    ig.locked = mask.Y | mask.RT
-                    ig.clearNext = true
+                    ig.claim(mask.Y | mask.RT)
                     note("Pierce buffered F" .. tostring(f) .. " " .. why)
                 else
                     note("Pierce input left native " .. why)
@@ -629,9 +635,9 @@ local function capture(downMask, raw, command)
     elseif bits == pair and new ~= 0 and fresh then
         key = "pair"
     elseif visible == mask.Y and new == mask.Y then
-        key = "y"
+        key, bits = "y", visible
     elseif visible == mask.B and new == mask.B then
-        key = "b"
+        key, bits = "b", visible
     elseif
         releaseB
         and not ig.mode
@@ -708,8 +714,7 @@ local function capture(downMask, raw, command)
                 keep = ig.hunter:checkWeaponContinueFlag(92)
             end
             if keep then
-                ig.locked = (ig.locked or 0) | bits
-                ig.clearNext = true
+                ig.claim(bits)
                 return
             end
         end
@@ -761,8 +766,7 @@ local function capture(downMask, raw, command)
             ig.pressed.tap = os.clock()
             return
         end
-        ig.locked = (ig.locked or 0) | bits
-        ig.clearNext = true
+        ig.claim(bits)
         note("Accepted " .. key .. " | " .. ig.status)
         if key == "boost" then
             note(("Boost aim=%s F%.2f pre=%d open=%d end=%d"):format(tostring(ig.aim), ig.frame, e[1], e[2], e[3]))
@@ -835,7 +839,16 @@ do
         ig.dodgeDown, ig.yAt, ig.bAt = nil, nil, nil
         mark.down, mark.press, mark.tap = nil, nil, nil
         ig.stickInput = nil
-        ig.locked, ig.buttons, ig.pressed, ig.clearNext = false, 0, nil, false
+        -- Losing the device or handing input to the UI is not a B release.
+        -- Keep completed taps that are waiting only for a cancel window.
+        local q = ig.queued
+        if q and not q.released and (q.tap or q.markB or q.waitB) then ig.queued = nil end
+        local air = ig.airAim or ig.spinFall or ig.run
+        if air then
+            if air.attack and air.attack.wait then air.attack = nil end
+            if air.airRT and not air.airRT.pending then air.airRT = nil end
+        end
+        ig.locked, ig.buttons, ig.pressed, ig.claimed = false, 0, nil, 0
     end
     ig.clearInput = clearInput
 
@@ -1143,32 +1156,31 @@ local function consumeComboCommand(result, cmd)
     local normal, cancel = result:checkNormalCommand(cmd), result:checkCancelCommand(cmd)
     if normal then result:get_field("_CommandResultNormal"):call("off(System.Int32)", cmd) end
     if cancel then result:get_field("_CommandResultCancel"):call("off(System.Int32)", cmd) end
-    if normal or cancel then note(("Combo consumed cmd=%d | %s"):format(cmd, ig.describeAction())) end
+    if feedback.observe and (normal or cancel) then note(("Combo consumed cmd=%d | %s"):format(cmd, ig.describeAction())) end
+    return normal or cancel
 end
 
 local function hook()
     local t = assert(sdk.find_type_definition("app.cHunterOperation"))
     local entry = assert(t:get_method("updateCommand"))
     assert(not entry:is_static())
-    local clear = sdk.find_type_definition("app.cPlayerCommandResult"):get_method("clearResult")
     local logged = false
     -- Beta groups 1/2/5 put BOOST_ACTION_SINGLE ahead of Y, B, Y+B,
     -- focus strike and the two RB sheathe commands.
     local boostConflicts = { 22, 24, 26, 63, 20, 21 }
-    local canClear = thread and thread.get_hook_storage and clear and not clear:is_static() and #clear:get_param_types() == 0
+    local canFilter = thread and thread.get_hook_storage ~= nil
     sdk.hook(entry, function(args)
         if not ig.hunter or not ig.ready or not ig.enabled then return end
         guarded(function()
             local op = sdk.to_managed_object(args[2])
             if not op or op:get_field("_Character") ~= ig.hunter then return end
-            ig.clearedWalk = nil
-            ig.inputSource = canClear and "Command" or "Command (pad only)"
+            ig.inputSource = canFilter and "Command" or "Command (pad only)"
             if not logged then
                 logged = true
                 note("Local " .. ig.inputSource)
             end
             sample(true, op)
-            if canClear then
+            if canFilter then
                 local air = ig.spinFall or (ig.run and ig.run.lift and ig.run)
                 if (air or (ig.expect and ig.expect.spinKey) or ig.aimCount >= 3) and not reframework:is_drawing_ui() then
                     thread.get_hook_storage().airResult = op:get_field("_CommandResult")
@@ -1200,20 +1212,21 @@ local function hook()
                 if (y or third or neutral) and not reframework:is_drawing_ui() then
                     thread.get_hook_storage().comboResult = op:get_field("_CommandResult")
                 end
-                if edge and edge.key == "boost" and edge.c == 2 and not reframework:is_drawing_ui() then
+                if edge and edge.key == "boost" and (edge.c == 2 or ig.claimed ~= 0) and not reframework:is_drawing_ui() then
                     thread.get_hook_storage().boostResult = op:get_field("_CommandResult")
-                elseif ig.clearNext and not y then
-                    thread.get_hook_storage().ig02 = op:get_field("_CommandResult")
+                elseif ig.claimed ~= 0 and not y then
+                    local st = thread.get_hook_storage()
+                    st.claimResult, st.claimed = op:get_field("_CommandResult"), ig.claimed
                 end
             end
-            ig.clearNext = false
+            ig.claimed = 0
         end)
     end, function(ret)
-        if ig.enabled and canClear and ig.hunter then
+        if ig.enabled and canFilter and ig.hunter then
             guarded(function()
                 local st = thread.get_hook_storage()
-                local result = st.ig02
-                st.ig02 = nil
+                local result, claimed = st.claimResult, st.claimed
+                st.claimResult, st.claimed = nil, nil
                 local combo = st.comboResult
                 st.comboResult = nil
                 if combo and ig.readSource(ig.layerRef) and ig.bank == 20 and ig.category == 2 then
@@ -1274,7 +1287,9 @@ local function hook()
                             )
                         else
                             s.readAir = true
-                            if actions.airCommands(s, air) then result = air end
+                            local normal, cancel = actions.airCommands(s, air)
+                            if normal then air:get_field("_CommandResultNormal"):call("off(System.Int32)", normal) end
+                            if cancel then air:get_field("_CommandResultCancel"):call("off(System.Int32)", cancel) end
                         end
                     end
                 end
@@ -1342,7 +1357,7 @@ local function hook()
                     and queued
                     and queued.key == "boost"
                     and ig.readSource(ig.layerRef)
-                    and ig.bank == 20
+                    and (ig.bank == 20 or actions.sheathed())
                     and ig.category == queued.c
                     and ig.actionIndex == queued.i
                     and ig.clip == queued.src
@@ -1350,32 +1365,27 @@ local function hook()
                     and actions.route("boost")
                 then
                     for _, cmd in ipairs(boostConflicts) do
-                        local normal, cancel = boost:checkNormalCommand(cmd), boost:checkCancelCommand(cmd)
-                        if normal then boost:get_field("_CommandResultNormal"):call("off(System.Int32)", cmd) end
-                        if cancel then boost:get_field("_CommandResultCancel"):call("off(System.Int32)", cmd) end
-                        if feedback.observe and (normal or cancel) and not queued.conflict then
+                        if consumeComboCommand(boost, cmd) and feedback.observe and not queued.conflict then
                             queued.conflict = cmd
                             note(("Boost reserved over cmd=%d F%.2f open=%d"):format(cmd, ig.frame, queued.rule[2]))
                         end
                     end
                 end
                 if result then
-                    local edge = ig.pressed or ig.queued
-                    if edge and edge.key == "y" then ig.clearedWalk = result:checkNormalCommand(0) end
-                    -- Focus belongs to the player, even on a captured attack.
-                    local aim, off = result:checkNormalCommand(61), result:checkNormalCommand(66)
-                    local aimCancel, offCancel = result:checkCancelCommand(61), result:checkCancelCommand(66)
-                    result:call("clearResult")
-                    if aim then result:enableNormalCommand(61) end
-                    if off then result:enableNormalCommand(66) end
-                    if aimCancel then result:enableCancelCommand(61) end
-                    if offCancel then result:enableCancelCommand(66) end
+                    -- WP10 uses 22/24 for Y/B and 26 for the chord. P50 uses 31
+                    -- with the same Y edge. Only an accepted air evade owns 7.
+                    local y, b = claimed & mask.Y ~= 0, claimed & mask.B ~= 0
+                    if y then consumeComboCommand(result, 22) end
+                    if b then consumeComboCommand(result, 24) end
+                    if y and b then consumeComboCommand(result, 26) end
+                    if mask.RT and claimed & mask.RT ~= 0 then consumeComboCommand(result, 31) end
+                    if mask.A and claimed & mask.A ~= 0 then consumeComboCommand(result, 7) end
                 end
             end)
         end
         return ret
     end)
-    ig.aimEnabled = canClear
+    ig.aimEnabled = canFilter
 end
 
 local function hasBank(m)
@@ -1497,7 +1507,7 @@ local function motionReady(motion)
         end
         ig.status = "Waiting for IG idle | bank " .. tostring(ig.bank)
         ig.locked = false
-        ig.clearNext = false
+        ig.claimed = 0
         return
     end
     if ig.bank == 20 and ig.armed == nil then
@@ -1512,7 +1522,7 @@ local function motionReady(motion)
     end
     if ig.armed == false then
         ig.reset()
-        ig.locked, ig.clearNext = false, false
+        ig.locked, ig.claimed = false, 0
         ig.status = "Missing IGGallery resource"
         return
     end
@@ -1520,8 +1530,6 @@ local function motionReady(motion)
 end
 
 local function tick()
-    local beforeClear = ig.clearedWalk
-    ig.clearedWalk = nil
     ig.ready = false
     local motion, layer, weapon = readHunter()
     if not layer then return end
@@ -1534,7 +1542,7 @@ local function tick()
             leave()
         else
             ig.reset()
-            ig.buttons, ig.locked, ig.clearNext = 0, false, false
+            ig.buttons, ig.locked, ig.claimed = 0, false, 0
         end
         ig.status = ig.enabled and "Close REFramework to play" or "Disabled"
         return
@@ -1574,7 +1582,7 @@ local function tick()
     end
     combat.refreshKey()
     ig.ready = true
-    actions.update(layer, ig.actor, dt, now, beforeClear, boostAtEntry)
+    actions.update(layer, ig.actor, dt, now, boostAtEntry)
 end
 
 -- Build the three modules before installing any hooks.
@@ -1592,7 +1600,7 @@ local hooked, why = pcall(hook)
 if not hooked then note("HID fallback: " .. tostring(why)) end
 
 re.on_application_entry("UpdateHID", function()
-    ig.clearNext = false
+    ig.claimed = 0
     released = 0
     ig.inputSource = "HID"
     guarded(sample)

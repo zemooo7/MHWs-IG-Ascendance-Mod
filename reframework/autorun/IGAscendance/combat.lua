@@ -31,13 +31,15 @@ return function(ig)
         if ig.run and ig.run.emptySpin and ig.seen then ig.run.emptySpin = nil end
         ig.weapon = ig.hunter:get_WeaponHandling()
         if ig.evade or ig.evadeBonus then
-            -- Keep the bonus through the two landing actions that admit landRise.
-            local landing = ig.category == 2 and (ig.actionIndex == 51 or ig.actionIndex == 52)
+            -- updateEnemyStepCount keeps the bonus through the successful
+            -- dodge itself, advancing slash landing, and both dive landings.
+            local landing = ig.category == 2 and (ig.actionIndex == 49 or ig.actionIndex == 51 or ig.actionIndex == 52)
+            local won = ig.category == 2 and ig.actionIndex == 38 and ig.evade and ig.evade.won
             if
                 ig.weapon ~= ig.boundWeapon
                 or ig.bank ~= 20
                 or ig.hunter:checkHunterContinueFlag(92)
-                or (not landing and ig.hunter:get_StandState() ~= 1)
+                or (not landing and not won and ig.hunter:get_StandState() ~= 1)
             then
                 combat.endEvade(true)
             elseif ig.category ~= 2 or ig.actionIndex ~= 38 then
@@ -2059,10 +2061,17 @@ return function(ig)
             return setup and setup:get_ShootingInfo() == s.ticket
         end
         local function release(s)
-            if s.manual and s.shell:isInUse() and not s.shell:isRequestDestroy() and owned(s) then
-                local reason = sdk.find_type_definition("ace.ShellDef.ShellDestroyRequestType"):get_field("LIFESPAN")
-                s.shell:requestDestroy(reason:get_data(nil))
+            if not s.manual and s.extra <= 0 then return end
+            if not s.shell:isInUse() or s.shell:isRequestDestroy() or not owned(s) then return end
+            if not s.manual then
+                local left = s.part:get_field("_LifeTimerOverWrite") - s.extra
+                if left > 0 then
+                    s.part:setLifeTimerLimit(left)
+                    return
+                end
             end
+            local reason = sdk.find_type_definition("ace.ShellDef.ShellDestroyRequestType"):get_field("LIFESPAN")
+            s.shell:requestDestroy(reason:get_data(nil))
         end
         function combat.endEvade(clear)
             local s = ig.evade
@@ -2089,11 +2098,19 @@ return function(ig)
                 pending.part = part
             end
         end
+        -- All four OBT directions set ActionTrg3 at F0. WP10_JUST_DODGE
+        -- uses its own 0.4 s lifetime, separate from the ordinary dodge.
+        local rates = { [0] = 1, 1.05, 1.10, 1.15, 1.20, 1.25 }
         local function begin()
             local skill = ig.hunter:get_HunterSkill()
-            local duration = skill:getDodgeNoHitTime(11)
-            assert(duration > 0, "Invalid WP10_AIR_DODGE duration")
-            if ig.boost > 0 then duration = duration * 1.5 end
+            local rate = single(rates[skill:getSkillDodgeNoHitLv()])
+            local prepare = ig.hunter:get_field("_HunterComp"):get_field("Prepare")
+            local active = prepare:get_ActiveSkillController()
+            if active and active:call("isWearActiveMantle(app.HunterDef.ACTIVE_SKILL)", 3) then
+                rate = rate * single(1.2)
+            end
+            if ig.boost > 0 then rate = rate * 1.5 end
+            local duration = single(single(0.4) * rate)
             local s = pending
             if not s.part then
                 -- Native skill gate in beginDodgeNoHit. Never duplicate a native
@@ -2119,11 +2136,15 @@ return function(ig)
             else
                 s.shell = s.part:get_Shell()
                 s.ticket = assert(s.shell:get_Setting():get_ShootingInfo())
+                -- The retail callback has set the actual skill timer. Share one
+                -- sensor but keep both deadlines on its own game-time clock.
+                local native = s.part:get_field("_LifeTimerOverWrite")
+                assert(native > 0, "Invalid native air dodge timer")
+                s.extra = single(duration - native)
                 ig.evade = s
             end
-            -- Retail's own create callback sets this same timer. The component
-            -- supplies NO_HIT and expires itself. Do not extend any other timer.
-            s.part:setLifeTimerLimit(duration)
+            if s.manual or s.extra > 0 then s.part:setLifeTimerLimit(duration) end
+            if s.manual then ig.hunter:onHunterContinueFlag(0) end -- NO_HIT on the creation frame
             note(("Air dodge sensor %s %.4fs"):format(s.manual and "common" or "native", duration))
         end
         local function vibrate()
@@ -2145,8 +2166,17 @@ return function(ig)
         end
         local function contact(args)
             local s = ig.evade
-            if s.won or not ig.ready or not ig.enabled or sdk.to_managed_object(args[2]) ~= ig.hunter then return end
-            -- Retail requests destruction before calling doHitMikiri.
+            if sdk.to_managed_object(args[2]) ~= ig.hunter
+                or sdk.to_managed_object(args[3]):get_DamageObj() ~= s.shell:get_GameObject()
+                or not owned(s)
+            then
+                return
+            end
+            -- Retail requests destruction before doHitMikiri, but the timer
+            -- still holds the remainder. Only its original window grants skills.
+            local left = s.part:get_field("_LifeTimerOverWrite")
+            if s.manual or left <= math.max(0, s.extra) then args[4] = sdk.to_ptr(0) end
+            if left <= 0 or (not s.manual and left <= -s.extra) or s.won or not ig.ready or not ig.enabled then return end
             local id = ig.baseController:get_CurrentActionID()
             if
                 sdk.get_native_field(id, AT, "_Category") ~= 2
@@ -2154,8 +2184,6 @@ return function(ig)
                 or ig.hunter:get_WeaponHandling() ~= ig.weapon
                 or ig.hunter:get_StandState() ~= 1
                 or ig.hunter:checkHunterContinueFlag(92)
-                or sdk.to_managed_object(args[3]):get_DamageObj() ~= s.shell:get_GameObject()
-                or not owned(s)
             then
                 return
             end
@@ -3091,6 +3119,53 @@ return function(ig)
             local pack = "app.Wp10_Pack_Export"
             local dive = entry(pack, "table_b1c300de_b884_4b2b_bbd5_03fe29a3ca6f")
             local dodge = entry(pack, "table_bcd94b6f_e651_4bb6_b4ab_2e229347c988")
+            -- Ground focus strike checks WALK first. Ascendance then runs P28
+            -- before P38 on a miss. The retail pack already implements P28,
+            -- including command registration, stamina and the AIR_DODGE slot.
+            local focus = entry("app.Wp10_Export", "table_e524853b_ed29_76d8_0a81_b2ec4486e05b")
+            local ground = entry(pack, "table_c3b2c288_81c4_420c_bef4_cf2fb6c6ffe7")
+            local focusCommand, focusOperator
+            sdk.hook(focus, function(args)
+                if not ig.ready or not ig.enabled or reframework:is_drawing_ui() then return end
+                guarded(function()
+                    local command = sdk.to_managed_object(args[3])
+                    if command:get_Character() ~= ig.hunter then return end
+                    local operator = sdk.to_managed_object(args[4])
+                    -- The hit variant shares this table. Only NORMAL has a
+                    -- current action to check. INIT and PREPARE register both.
+                    if operator:get_ExecuteMode() == 0 then
+                        local id = ig.baseController:get_CurrentActionID()
+                        if sdk.get_native_field(id, AT, "_Category") ~= 2
+                            or sdk.get_native_field(id, AT, "_Index") ~= 23
+                            or ig.weapon:get_field("IsAimAttackHitted")
+                        then
+                            return
+                        end
+                    end
+                    focusCommand, focusOperator = command, operator
+                    thread.get_hook_storage().igFocusCommand = command
+                end)
+            end, function(ret)
+                if focusCommand == thread.get_hook_storage().igFocusCommand then
+                    focusCommand, focusOperator = nil, nil
+                end
+                return ret
+            end)
+            sdk.hook(ground, function(args)
+                if not focusCommand then return end
+                local accepted
+                guarded(function()
+                    if sdk.to_managed_object(args[3]) ~= focusCommand or sdk.to_managed_object(args[4]) ~= focusOperator then return end
+                    accepted = dodge:call(sdk.to_managed_object(args[2]), focusCommand, focusOperator)
+                end)
+                if accepted then
+                    thread.get_hook_storage().igFocusDodge = true
+                    return sdk.PreHookResult.SKIP_ORIGINAL
+                end
+            end, function(ret)
+                if focusCommand and thread.get_hook_storage().igFocusDodge then return sdk.to_ptr(1) end
+                return ret
+            end)
             local current
             sdk.hook(jump, function(args)
                 if not ig.ready or not ig.enabled or reframework:is_drawing_ui() then return end

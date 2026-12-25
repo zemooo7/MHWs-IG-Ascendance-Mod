@@ -2172,21 +2172,18 @@ return function(ig)
             then
                 return
             end
-            -- Retail requests destruction before doHitMikiri, but the timer
-            -- still holds the remainder. Only its original window grants skills.
+            -- WP10_JUST_DODGE allows native skill checks throughout a valid
+            -- contact. Keep a longer retail skill window independent of the bonus.
             local left = s.part:get_field("_LifeTimerOverWrite")
-            if s.manual or left <= math.max(0, s.extra) then args[4] = sdk.to_ptr(0) end
-            if left <= 0 or (not s.manual and left <= -s.extra) or s.won or not ig.ready or not ig.enabled then return end
-            local id = ig.baseController:get_CurrentActionID()
-            if
-                sdk.get_native_field(id, AT, "_Category") ~= 2
-                or sdk.get_native_field(id, AT, "_Index") ~= 38
-                or ig.hunter:get_WeaponHandling() ~= ig.weapon
-                or ig.hunter:get_StandState() ~= 1
-                or ig.hunter:checkHunterContinueFlag(92)
-            then
-                return
-            end
+            local id = ig.ready and ig.enabled and ig.baseController:get_CurrentActionID()
+            local valid = left > 0 and (s.manual or left > -s.extra)
+                and id and sdk.get_native_field(id, AT, "_Category") == 2
+                and sdk.get_native_field(id, AT, "_Index") == 38
+                and ig.hunter:get_WeaponHandling() == ig.weapon
+                and ig.hunter:get_StandState() == 1
+                and not ig.hunter:checkHunterContinueFlag(92)
+            if not valid and (s.manual or left <= math.max(0, s.extra)) then args[4] = sdk.to_ptr(0) end
+            if not valid or s.won then return end
             s.won, ig.evadeBonus = true, true
             ig.hunter:startHyperArmorTimer(0.5)
             note("Perfect air dodge")
@@ -2201,6 +2198,20 @@ return function(ig)
         isolate(function()
             local hunter = sdk.find_type_definition("app.HunterCharacter")
             local mikiri = sdk.find_type_definition("app.mcShellPlMikiri")
+            -- Retail shootBodyAxis ends doEnter with zero landing delay.
+            -- Restore the WP10 air dodge delay after it writes the velocity.
+            local dodge = sdk.find_type_definition("app.Wp10Action.cAirDodge")
+            sdk.hook(assert(dodge:get_method("doEnter")), function(args)
+                if ig.ready and ig.enabled and not reframework:is_drawing_ui()
+                    and sdk.to_managed_object(args[2]):get_Chara() == ig.hunter
+                then
+                    thread.get_hook_storage().igAirLaunch = ig.hunter
+                end
+            end, function(ret)
+                local actor = thread.get_hook_storage().igAirLaunch
+                if actor then actor:set_field("_LandIgnoreTimer", single(0.2)) end
+                return ret
+            end)
             sdk.hook(assert(mikiri:get_method("onSetup")), function(args)
                 if pending then thread.get_hook_storage().igSensor = sdk.to_managed_object(args[2]) end
             end, function(ret)
@@ -3132,7 +3143,7 @@ return function(ig)
                     if command:get_Character() ~= ig.hunter then return end
                     local operator = sdk.to_managed_object(args[4])
                     -- The hit variant shares this table. Only NORMAL has a
-                    -- current action to check. INIT and PREPARE register both.
+                    -- current action to check. PREPARE registers the command.
                     if operator:get_ExecuteMode() == 0 then
                         local id = ig.baseController:get_CurrentActionID()
                         if sdk.get_native_field(id, AT, "_Category") ~= 2
@@ -3153,12 +3164,12 @@ return function(ig)
             end)
             sdk.hook(ground, function(args)
                 if not focusCommand then return end
-                local accepted
+                local matched
                 guarded(function()
                     if sdk.to_managed_object(args[3]) ~= focusCommand or sdk.to_managed_object(args[4]) ~= focusOperator then return end
-                    accepted = dodge:call(sdk.to_managed_object(args[2]), focusCommand, focusOperator)
+                    matched = dodge:call(sdk.to_managed_object(args[2]), focusCommand, focusOperator)
                 end)
-                if accepted then
+                if matched then
                     thread.get_hook_storage().igFocusDodge = true
                     return sdk.PreHookResult.SKIP_ORIGINAL
                 end

@@ -451,20 +451,29 @@ return function(ig)
     -- that call without advancing charge twice or editing the shared action.
     local function directCharge(args)
         if not ig.ready or not ig.enabled then return end
+        local air = ig.evadeBonus and ig.hunter:get_StandState() == 1 and not ig.hunter:checkHunterContinueFlag(92)
         local neutral = ig.mode == 910 and ig.hostIndex == 0
         if
-            not neutral and not (mark.enabled and ig.hostIndex == 31 and (ig.mode == 931 or ig.mode == 971 or ig.mode == 972))
+            not air
+            and not neutral
+            and not (mark.enabled and ig.hostIndex == 31 and (ig.mode == 931 or ig.mode == 971 or ig.mode == 972))
         then
             return
         end
         if
             sdk.to_managed_object(args[2]) ~= ig.weapon
-            or (sdk.to_int64(args[3]) & 0xffffffff) ~= 1
             or ig.hunter:get_WeaponHandling() ~= ig.weapon
             or ig.weapon:get_Hunter() ~= ig.hunter
         then
             return
         end
+        -- Retail checks red extract itself, but only counts actual vaults.
+        -- A successful air dodge also grants level 2, even on updateCharge(0).
+        if air then
+            args[3] = sdk.to_ptr(2)
+            return
+        end
+        if (sdk.to_int64(args[3]) & 0xffffffff) ~= 1 then return end
         local ctrl = ig.hunter:get_BaseActionController()
         local id = ctrl and ctrl:get_CurrentActionID()
         if
@@ -600,7 +609,6 @@ return function(ig)
     -- 2/66 snapshots ChargeAttackLv once. Further charge updates belong to
     -- the next action. Only its temporary hit parameter needs the extra rate.
     local function riseLevel()
-        if ig.evadeBonus and ig.red then return 2 end
         local t = ig.weapon:get_ChargeTimer()
         if t >= 1.2 then return 2 end
         if t >= 0.8 then return 1 end

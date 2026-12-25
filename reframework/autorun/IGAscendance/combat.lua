@@ -2056,12 +2056,12 @@ return function(ig)
     -- The extra receiver belongs to the local weapon, never the hunter pool.
     function combat.bindEvade()
         local disabled
-        local function owned(s)
-            local setup = s.shell:get_Setting()
+        local function owned(s, shell)
+            local setup = shell:get_Setting()
             return setup and setup:get_ShootingInfo() == s.ticket
         end
         local function release(s)
-            if s.shell and s.shell:isInUse() and not s.shell:isRequestDestroy() and owned(s) then
+            if s.shell and s.shell:isInUse() and not s.shell:isRequestDestroy() and owned(s, s.shell) then
                 local reason = sdk.find_type_definition("ace.ShellDef.ShellDestroyRequestType"):get_field("LIFESPAN")
                 s.shell:requestDestroy(reason:get_data(nil))
             end
@@ -2100,15 +2100,8 @@ return function(ig)
             ig.weapon:resetMikiriCashInfo()
             ig.evade = { action = action, handler = ig.weapon }
         end
-        -- All four OBT directions raise ActionTrg3 at F0. Retail lacks this
-        -- event. Use the first main-phase update after its updateCharge call.
         local rates = { [0] = 1, 1.05, 1.10, 1.15, 1.20, 1.25 }
-        local function begin(s)
-            if ig.hunter:get_WeaponHandling() ~= s.handler then
-                combat.endEvade(true)
-                return
-            end
-            if s.action:get_field("_Phase") ~= 0 then return end
+        local function setLifetime(shell)
             local skill = ig.hunter:get_HunterSkill()
             local rate = single(rates[skill:getSkillDodgeNoHitLv()])
             local prepare = ig.hunter:get_field("_HunterComp"):get_field("Prepare")
@@ -2117,6 +2110,23 @@ return function(ig)
                 rate = rate * single(1.2)
             end
             if ig.boost > 0 then rate = rate * 1.5 end
+            -- Only this instance's TIMER changes. Both skill sensors and the
+            -- shared parameter object retain their original lifetimes.
+            local timer = shell:get_field("_LifeTimer")
+            local duration = single(timer:get_field("_Limit") * rate)
+            timer:set_field("_Limit", duration)
+            shell:set_field("_LifeTimer", timer)
+            note(("Air dodge sensor WP10 %.4fs"):format(duration))
+        end
+        local function begin(s)
+            if ig.hunter:get_WeaponHandling() ~= s.handler then
+                combat.endEvade(true)
+                return
+            end
+            if s.action:get_field("_Phase") ~= 0 then return end
+            -- MOT 71-74 raise this once at F0. The getter consumes the event.
+            local track = ig.hunter:get_field("_HunterMotionSupporter"):get_BaseBasicMotionSeq()
+            if not track:get_ActionTrg3() then return end
             local info = sdk.create_instance("app.cShellShootingInfo"):add_ref()
             info:call(".ctor()")
             local transform = ig.actor:get_Transform()
@@ -2127,22 +2137,32 @@ return function(ig)
             rot:set_field("_Value", transform:get_Rotation())
             info:set_StartPos(pos)
             info:set_StartRot(rot)
+            local shell = s.handler:createShell(10, info, nil)
             s.ticket = info
-            s.shell = s.handler:createShell(10, info, nil)
-            if not s.shell then
-                note("WP10 air dodge creation failed")
-                combat.endEvade(false)
-                return
-            end
-            assert(owned(s), "WP10 air dodge ticket mismatch")
-            -- Only this instance's TIMER changes. Both skill sensors and the
-            -- shared parameter object retain their original lifetimes.
-            local timer = s.shell:get_field("_LifeTimer")
-            local duration = single(timer:get_field("_Limit") * rate)
-            timer:set_field("_Limit", duration)
-            s.shell:set_field("_LifeTimer", timer)
             ig.hunter:onHunterContinueFlag(0)
-            note(("Air dodge sensor WP10 %.4fs"):format(duration))
+            if shell and shell:get_Valid() then
+                assert(owned(s, shell), "WP10 air dodge ticket mismatch")
+                s.shell = shell
+                setLifetime(shell)
+            else
+                note("WP10 air dodge no immediate receiver")
+            end
+        end
+        -- Retail skips Weapon.evShell_PostShoot on a deferred creation.
+        -- The pool activates that receiver after setup, before its first hit.
+        local function delayed(s, ptr)
+            local shell = sdk.to_managed_object(ptr)
+            if not shell or not shell:get_Valid() or not owned(s, shell) then return end
+            local owner = shell:get_ShellOwner()
+            local wp = ig.hunter:get_Weapon()
+            if not wp or owner ~= wp:get_GameObject() or ig.hunter:get_WeaponHandling() ~= s.handler
+                or ig.baseController:get_CurrentAction() ~= s.action then return end
+            s.shell = shell
+            setLifetime(shell)
+            wp:evShell_PostShoot(shell)
+            local controller = wp:get_field("_ShellCreateController")
+            shell:set_field("IsMasterShell", controller:getMaster(shell, owner))
+            note("WP10 air dodge deferred receiver bound")
         end
         local function vibrate()
             local guid = ValueType.new(sdk.find_type_definition("System.Guid"))
@@ -2167,7 +2187,7 @@ return function(ig)
             -- Observe the matching receiver before native skill deduplication.
             if sdk.to_managed_object(args[2]) ~= ig.hunter
                 or sdk.to_managed_object(args[3]):get_DamageObj() ~= s.shell:get_GameObject()
-                or not owned(s)
+                or not owned(s, s.shell)
                 or s.shell:get_field("_LifeTimer"):get_field("_IsTimeOut")
                 or ig.baseController:get_CurrentAction() ~= s.action
                 or ig.hunter:get_WeaponHandling() ~= s.handler
@@ -2200,7 +2220,7 @@ return function(ig)
             end)
             sdk.hook(assert(dodge:get_method("doUpdate")), function(args)
                 local s = ig.evade
-                if s and not s.shell and sdk.to_managed_object(args[2]) == s.action then
+                if s and not s.ticket and sdk.to_managed_object(args[2]) == s.action then
                     thread.get_hook_storage().igAirDodge = s
                 end
             end, function(ret)
@@ -2208,6 +2228,11 @@ return function(ig)
                 if s and s == ig.evade then isolate(begin, s) end
                 return ret
             end)
+            local pool = sdk.find_type_definition("ace.ShellPoolManagerBase")
+            sdk.hook(assert(pool:get_method("activateShell")), function(args)
+                local s = ig.evade
+                if s and s.ticket and not s.shell and ig.ready and ig.enabled then isolate(delayed, s, args[3]) end
+            end, function(ret) return ret end)
             -- cAirDodge inherits exit. Release before another action starts,
             -- including consecutive air dodges with the same action ID.
             local base = sdk.find_type_definition("app.cCharacterActionBase")

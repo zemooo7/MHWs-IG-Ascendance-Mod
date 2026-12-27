@@ -2052,6 +2052,48 @@ return function(ig)
         end
     end
 
+    -- Ascendance starts Dodge Slash evasion before the inherited attack entry.
+    -- Retail has no type 19. MAX explicitly skips the Bubble Dance count, and
+    -- the native timer and dodge-skill receiver share this one duration query.
+    function combat.bindDodgeSlash()
+        local begin = assert(sdk.find_type_definition("app.HunterCharacter"):get_method("beginDodgeNoHit"))
+        local types = begin:get_param_types()
+        local skipCount = types[1]:get_field("MAX"):get_data(nil)
+        local empty = ValueType.new(types[2])
+        empty:set_field("_HasValue", false)
+        local pending
+        local skill = sdk.find_type_definition("app.cHunterSkill")
+        sdk.hook(assert(skill:get_method("getDodgeNoHitTime")), function(args)
+            if
+                pending
+                and (sdk.to_int64(args[3]) & 0xffffffff) == skipCount
+                and sdk.to_managed_object(args[2]) == pending
+            then
+                thread.get_hook_storage().igSlashTime = sdk.float_to_ptr((20 + 3 * pending:getSkillDodgeNoHitLv()) / 60)
+                pending = nil
+                return sdk.PreHookResult.SKIP_ORIGINAL
+            end
+        end, function(ret)
+            return thread.get_hook_storage().igSlashTime or ret
+        end)
+        local base = sdk.find_type_definition("app.Wp10Action.cWp10BatonAttackBase")
+        sdk.hook(assert(base:get_method("doEnter")), function(args)
+            if not ig.ready or not ig.enabled or reframework:is_drawing_ui() then return end
+            local action = sdk.to_managed_object(args[2])
+            if action:get_Chara() ~= ig.hunter then return end
+            if action:get_type_definition():get_full_name() ~= "app.Wp10Action.cBatonBSlash" then return end
+            pending = ig.hunter:get_HunterSkill()
+            local ok, err = pcall(begin.call, begin, ig.hunter, skipCount, empty)
+            local missed = pending ~= nil
+            pending = nil
+            if not ok then
+                note("Dodge Slash evasion failed " .. tostring(err))
+            elseif missed then
+                note("Dodge Slash duration query missing")
+            end
+        end, function(ret) return ret end)
+    end
+
     -- Retail still handles beginDodgeNoHit(11) and any ordinary dodge skills.
     -- The extra receiver belongs to the local weapon, never the hunter pool.
     function combat.bindEvade()

@@ -1013,9 +1013,11 @@ return function(ig)
     actions.spinAir = { [941] = 84, [944] = 84, [947] = 84, [950] = 81, [953] = 81 }
     actions.edges[962] = { pair = { 25, 47, 57, 956 }, boost = { 25, 57, 67, 908, markGate = true } }
     -- Early hold attacks and the late P18 branch are distinct from regular B.
-    for _, edges in pairs(actions.edges) do
-        if edges.y then edges.y.slot = Y end
-        if edges.b then edges.b.slot = B end
+    -- The retail hosts cannot dispatch P50's Kinsect Combo or P44's
+    -- reverse spin. Use the source motion windows for these two inputs.
+    for clip, edges in pairs(actions.edges) do
+        if edges.y and clip ~= 908 then edges.y.slot = Y end
+        if edges.b and clip ~= 920 then edges.b.slot = B end
     end
 
     -- Read the native HunterBasic sequence at the actual sample, including late entries.

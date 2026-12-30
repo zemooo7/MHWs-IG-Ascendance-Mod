@@ -2103,9 +2103,11 @@ return function(ig)
             return setup and setup:get_ShootingInfo() == s.ticket
         end
         local function release(s)
-            if s.shell and s.shell:isInUse() and not s.shell:isRequestDestroy() and owned(s, s.shell) then
+            -- The native component can expire before the action exits.
+            local shell = s.shell
+            if shell and shell:get_Valid() and shell:isInUse() and not shell:isRequestDestroy() and owned(s, shell) then
                 local reason = sdk.find_type_definition("ace.ShellDef.ShellDestroyRequestType"):get_field("LIFESPAN")
-                s.shell:requestDestroy(reason:get_data(nil))
+                shell:requestDestroy(reason:get_data(nil))
             end
             if s.handler == ig.hunter:get_WeaponHandling() then s.handler:resetMikiriCashInfo() end
         end
@@ -2228,6 +2230,7 @@ return function(ig)
             -- Weapon hit handling requests destruction before doHitMikiri.
             -- Observe the matching receiver before native skill deduplication.
             if sdk.to_managed_object(args[2]) ~= ig.hunter
+                or not s.shell:get_Valid()
                 or sdk.to_managed_object(args[3]):get_DamageObj() ~= s.shell:get_GameObject()
                 or not owned(s, s.shell)
                 or s.shell:get_field("_LifeTimer"):get_field("_IsTimeOut")

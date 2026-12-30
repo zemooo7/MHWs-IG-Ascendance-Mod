@@ -8,7 +8,7 @@ This mod brings the reworked Insect Glaive from *Ascendance* to *Monster Hunter 
 
 1. Close the game. In Steam, right-click **Monster Hunter Wilds** and select **Manage → Browse local files**. This opens the folder containing `MonsterHunterWilds.exe`.
 2. If you don't have [REFramework](https://github.com/praydog/REFramework-nightly/releases) installed, download the build for Monster Hunter Wilds and place `dinput8.dll` next to `MonsterHunterWilds.exe`.
-3. [Download the mod (ZIP)](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/releases/download/v0.5.4/MHWs-IG-Ascendance-v0.5.4.zip) and extract it. Copy **`pak_mods`** and **`reframework`** directly into the game folder. Merge folders if prompted.
+3. [Download the mod (ZIP)](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/releases/download/v0.6.0/MHWs-IG-Ascendance-v0.6.0.zip) and extract it. Copy **`pak_mods`** and **`reframework`** directly into the game folder. Merge folders if prompted.
 4. Launch the game and press **Insert** to open REFramework. Make sure **PAK Directory Loading** is enabled. If you just turned it on, restart the game.
 
 ```text

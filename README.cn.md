@@ -8,7 +8,7 @@
 
 1. 退出游戏。在 Steam 库里右键点击《怪物猎人：荒野》，选择「管理 → 浏览本地文件」。打开的文件夹里应该能看到 `MonsterHunterWilds.exe`。
 2. 如果还没装 [REFramework](https://github.com/praydog/REFramework-nightly/releases)，下载《怪物猎人：荒野》对应的版本，把 `dinput8.dll` 放到 `MonsterHunterWilds.exe` 旁边。
-3. [下载 Mod 压缩包](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/releases/download/v0.5.4/MHWs-IG-Ascendance-v0.5.4.zip)并解压，把里面的 **`pak_mods`** 和 **`reframework`** 两个文件夹直接复制到游戏目录，遇到同名文件夹时选择合并。
+3. [下载 Mod 压缩包](https://github.com/zemooo7/MHWs-IG-Ascendance-Mod/releases/download/v0.6.0/MHWs-IG-Ascendance-v0.6.0.zip)并解压，把里面的 **`pak_mods`** 和 **`reframework`** 两个文件夹直接复制到游戏目录，遇到同名文件夹时选择合并。
 4. 启动游戏，按 **Insert** 打开 REFramework，确认已开启 **PAK Directory Loading**。如果刚刚开启，重启一次游戏。
 
 ```text
